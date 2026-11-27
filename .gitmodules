@@ -1,0 +1,6 @@
+[submodule "Cavern"]
+	path = Cavern
+	url = git@github.com:oulianov/Cavern.git
+[submodule "mpv-cavern"]
+	path = mpv-cavern
+	url = git@github.com:oulianov/mpv-cavern.git

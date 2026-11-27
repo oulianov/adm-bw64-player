@@ -1,0 +1,106 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:AdmBw64Player"
+        x:Class="AdmBw64Player.MainWindow"
+        x:DataType="local:MainViewModel"
+        Title="ADM BW64 Player"
+        Width="640"
+        SizeToContent="Height"
+        CanResize="False"
+        DragDrop.AllowDrop="True"
+        DragDrop.Drop="DropFile">
+  <StackPanel Margin="20" Spacing="14">
+    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+      <TextBlock Grid.Column="0"
+                 Text="{Binding FileName}"
+                 FontSize="16"
+                 FontWeight="SemiBold"
+                 TextTrimming="CharacterEllipsis"
+                 VerticalAlignment="Center" />
+      <Button Grid.Column="1"
+              Name="OpenButton"
+              Content="Open file"
+              Click="OpenFile"
+              IsEnabled="{Binding Ready}" />
+    </Grid>
+
+    <Grid ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="12">
+      <Button Grid.Column="0"
+              Name="PlayButton"
+              Content="{Binding PlayLabel}"
+              MinWidth="72"
+              HorizontalContentAlignment="Center"
+              Click="TogglePause"
+              IsEnabled="{Binding Loaded}" />
+      <TextBlock Grid.Column="1" Text="{Binding PositionText}" VerticalAlignment="Center" />
+      <Slider Grid.Column="2"
+              Name="PositionSlider"
+              Minimum="0"
+              Maximum="{Binding Duration}"
+              Value="{Binding Position, Mode=TwoWay}"
+              IsEnabled="{Binding Loaded}" />
+      <TextBlock Grid.Column="3" Text="{Binding DurationText}" VerticalAlignment="Center" />
+    </Grid>
+
+    <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto,Auto,Auto" ColumnSpacing="12" RowSpacing="10">
+      <TextBlock Grid.Row="0" Grid.Column="0" Text="Volume" VerticalAlignment="Center" />
+      <Slider Grid.Row="0" Grid.Column="1"
+              Name="VolumeSlider"
+              Minimum="0"
+              Maximum="100"
+              Value="{Binding Volume, Mode=TwoWay}"
+              IsEnabled="{Binding Ready}" />
+
+      <TextBlock Grid.Row="1" Grid.Column="0" Text="Output" VerticalAlignment="Center" />
+      <TextBlock Grid.Row="1" Grid.Column="1" Name="OutputText" Text="{Binding OutputText}" VerticalAlignment="Center" />
+
+      <TextBlock Grid.Row="2" Grid.Column="0" Text="Layout" VerticalAlignment="Center" />
+      <ComboBox Grid.Row="2" Grid.Column="1"
+                Name="LayoutSelector"
+                MinWidth="200"
+                ItemsSource="{Binding LayoutChoices}"
+                SelectedIndex="{Binding LayoutChoice, Mode=TwoWay}"
+                IsEnabled="{Binding Ready}" />
+
+      <TextBlock Grid.Row="3" Grid.Column="0" Text="Compare" VerticalAlignment="Center" />
+      <StackPanel Grid.Row="3" Grid.Column="1" Orientation="Horizontal" Spacing="12">
+        <Button Name="OriginalButton"
+                Content="{Binding OriginalLabel}"
+                Click="OpenOriginal"
+                IsEnabled="{Binding CanAddOriginal}" />
+        <ToggleSwitch Name="CompareSwitch"
+                      OffContent="After: Atmos render"
+                      OnContent="Before: original mix"
+                      IsChecked="{Binding PlayOriginal, Mode=TwoWay}"
+                      IsEnabled="{Binding HasOriginal}" />
+        <TextBlock Name="OriginalName"
+                   Text="{Binding OriginalName}"
+                   MaxWidth="220"
+                   TextTrimming="CharacterEllipsis"
+                   VerticalAlignment="Center" />
+      </StackPanel>
+    </Grid>
+
+    <StackPanel Spacing="4" IsVisible="{Binding Loaded}">
+      <TextBlock Name="SourceTitle" Text="{Binding SourceTitle}" />
+      <local:WaveformView Name="SourceWaveform"
+                          Peaks="{Binding SourcePeaks}"
+                          Labels="{Binding SourceLabels}"
+                          MinimumChannels="{Binding SourceChannels}"
+                          CanSolo="True"
+                          Solo="{Binding SoloChannels, Mode=TwoWay}"
+                          Muted="{Binding MutedChannels, Mode=TwoWay}"
+                          SampleRate="{Binding SampleRate}" />
+      <TextBlock Name="OutputTitle" Text="{Binding OutputTitle}" Margin="0,8,0,0" />
+      <local:WaveformView Name="OutputWaveform"
+                          Peaks="{Binding OutputPeaks}"
+                          Labels="{Binding OutputLabels}"
+                          SampleRate="{Binding SampleRate}" />
+    </StackPanel>
+
+    <TextBlock Name="StatusText"
+               Text="{Binding Status}"
+               TextWrapping="Wrap"
+               IsVisible="{Binding Status, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+  </StackPanel>
+</Window>

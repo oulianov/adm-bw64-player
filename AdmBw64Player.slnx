@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/AdmBw64Player.Core/AdmBw64Player.Core.csproj" />
+    <Project Path="src/AdmBw64Player/AdmBw64Player.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/AdmBw64Player.Tests/AdmBw64Player.Tests.csproj" />
+  </Folder>
+  <Project Path="../Cavern/Cavern.Format/Cavern.Format.csproj" />
+  <Project Path="../Cavern/Cavern/Cavern.csproj" />
+</Solution>
