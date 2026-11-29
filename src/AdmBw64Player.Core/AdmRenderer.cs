@@ -1,32 +1,21 @@
 using System.Collections.Immutable;
 
-using Cavern;
-using Cavern.Channels;
-using Cavern.Filters;
+using AdmBw64Player.Ear;
 using Cavern.Format;
 using Cavern.Format.Common;
-using Cavern.Format.Decoders;
-using Cavern.Format.Renderers;
-using Cavern.Utilities;
-using Cavern.Virtualizer;
 
 namespace AdmBw64Player;
 
 /// <summary>
-/// Renders any sample range of an ADM BW64 file to the active <see cref="OutputLayout"/> with Cavern,
-/// or plays the mix it was made from in its place for comparison.
-/// Cavern keeps the output layout in static state, so only one renderer may be alive at a time.
+/// Renders any sample range of an ADM BW64 file to the active <see cref="OutputLayout"/>, the way the
+/// EAR Production Suite does: loudspeakers with the EBU ADM Renderer, headphones with the BEAR.
+/// Or plays the mix the file was made from in its place for comparison.
 /// </summary>
 public sealed class AdmRenderer : IDisposable {
     /// <summary>
-    /// Object positions are updated once per this many samples.
+    /// Samples rendered at a time. Metadata is applied once per block, with ramps in between.
     /// </summary>
-    const int updateRate = 256;
-
-    /// <summary>
-    /// Updates rendered per block, so the headphone virtualizer convolves a reasonably long buffer.
-    /// </summary>
-    const int updatesPerBlock = 4;
+    const int blockSize = 1024;
 
     public int SampleRate => reader.SampleRate;
 
@@ -38,15 +27,36 @@ public sealed class AdmRenderer : IDisposable {
     public long Length => reader.Length;
 
     /// <summary>
-    /// The file carries object metadata, as opposed to plain channels.
+    /// The file carries objects, as opposed to plain channels.
     /// </summary>
-    public bool HasObjects => renderer.HasObjects;
+    public bool HasObjects { get; }
 
     /// <summary>
-    /// The layout actually rendered. Differs from the requested one when binaural was requested for a file
-    /// whose sample rate the virtualizer's filters do not cover.
+    /// The layout actually rendered. Differs from the requested one when binaural was requested
+    /// but cannot be rendered, which <see cref="Notice"/> then explains.
     /// </summary>
     public OutputLayout Layout { get; private set; }
+
+    /// <summary>
+    /// Why <see cref="Layout"/> is not the layout that was asked for, if it is not.
+    /// </summary>
+    public string? Notice { get; private set; }
+
+    /// <summary>
+    /// Where the listener's head is turned, which the binaural render follows.
+    /// </summary>
+    public HeadPose HeadPose {
+        get => headPose;
+        set {
+            lock (locker) {
+                headPose = value;
+                if (renderer is BearRenderer bear) {
+                    bear.Pose = value;
+                }
+            }
+        }
+    }
+    HeadPose headPose = new(default, 1, 0, 0, 0);
 
     /// <summary>
     /// When set, this track is played on the front left and right channels of the layout instead of the render.
@@ -59,16 +69,15 @@ public sealed class AdmRenderer : IDisposable {
     volatile OriginalTrack? original;
 
     /// <summary>
-    /// When not empty, only these channels of the source are played: channels of the file, muting every other one
-    /// with Cavern's own switch for that, or the left (0) and right (1) channels of <see cref="Original"/>
-    /// while it plays.
+    /// When not empty, only these channels of the source are played: channels of the file,
+    /// or the left (0) and right (1) channels of <see cref="Original"/> while it plays.
     /// </summary>
     public ImmutableSortedSet<int> Solo {
         get => solo;
         set {
             lock (locker) {
                 solo = value;
-                ApplyAudibility();
+                DiscardRenderedAhead();
             }
         }
     }
@@ -83,7 +92,7 @@ public sealed class AdmRenderer : IDisposable {
         set {
             lock (locker) {
                 muted = value;
-                ApplyAudibility();
+                DiscardRenderedAhead();
             }
         }
     }
@@ -102,18 +111,24 @@ public sealed class AdmRenderer : IDisposable {
     readonly PeakHistory filePeaks, originalPeaks = new(OriginalTrack.Channels);
 
     readonly AudioReader reader;
-    readonly Renderer renderer;
-    readonly Listener listener;
+    readonly AdmScene scene;
+    readonly BearData? bearData;
     readonly object locker = new();
 
     /// <summary>
-    /// Headphone virtualization and its limiter, applied to whole rendered blocks the way Cavernize does it.
-    /// Null when rendering to loudspeakers.
+    /// The renderer for <see cref="Layout"/>, and for each channel handed out, the renderer's channel that feeds it (-1 for silence).
     /// </summary>
-    /// <remarks><see cref="Listener.HeadphoneVirtualizer"/> is not used: with it, rendering several updates
-    /// at once overruns the listener's buffer on the first block.</remarks>
-    VirtualizerFilter? virtualizer;
-    Normalizer? virtualizerLimiter;
+    IBlockRenderer renderer;
+    int[] routing;
+
+    /// <summary>
+    /// One block of the file as read, the same split by channel, the channels given to the renderer (null when not played),
+    /// and what the renderer made of them.
+    /// </summary>
+    readonly float[] interleaved;
+    readonly float[][] channels;
+    readonly float[]?[] played;
+    float[][] rendered;
 
     /// <summary>
     /// Rendered frames not handed out yet, interleaved in <see cref="Layout"/>.
@@ -122,14 +137,28 @@ public sealed class AdmRenderer : IDisposable {
     int pendingStart, pendingFrames;
 
     /// <summary>
-    /// Sample the next handed out frame belongs to.
+    /// Sample the next handed out frame belongs to, and sample of the file the renderer is given next.
+    /// The renderer is ahead by its own delay, so what it puts out lines up with the file.
     /// </summary>
-    long position;
+    long position, readPosition;
 
-    public AdmRenderer(string path, OutputLayout layout) {
-        reader = new TappedReader(path, this);
+    /// <summary>
+    /// Frames to drop from the renderer's output, the rest of its delay after starting from a new position.
+    /// </summary>
+    int discard;
+
+    /// <summary>
+    /// The renderer has to start over from <see cref="position"/>: after a seek, or a change it has not rendered with.
+    /// </summary>
+    bool restart = true;
+
+    /// <param name="bearData">Impulse responses for the binaural render; without them it is replaced by stereo.</param>
+    public AdmRenderer(string path, OutputLayout layout, BearData? bearData = null) {
+        this.bearData = bearData;
+        scene = AdmReader.Read(path);
+        reader = new RIFFWaveReader(path);
         try {
-            renderer = reader.GetRenderer();
+            reader.ReadHeader();
         } catch (SyncException e) {
             reader.Dispose();
             throw new NotSupportedException("Only RIFF WAVE and BW64 files can be played.", e);
@@ -137,57 +166,45 @@ public sealed class AdmRenderer : IDisposable {
             reader.Dispose();
             throw;
         }
-        filePeaks = new PeakHistory(reader.ChannelCount);
-        OutputPeaks = new PeakHistory(layout.ChannelCount);
 
-        listener = new Listener(false) {
-            SampleRate = reader.SampleRate,
-            UpdateRate = updateRate,
-            AudioQuality = QualityModes.Perfect,
-            LFESeparation = true,
-            LimiterOnly = true
-        };
-        listener.AttachSources(renderer.Objects);
+        HasObjects = scene.Items.Any(item => item is ObjectsItem);
+        filePeaks = new PeakHistory(SourceChannels);
+        interleaved = new float[blockSize * SourceChannels];
+        channels = [.. Enumerable.Range(0, SourceChannels).Select(_ => new float[blockSize])];
+        played = new float[]?[SourceChannels];
         Apply(layout);
     }
 
     /// <summary>
     /// Switch the output layout. Frames requested from now on are rendered to it.
     /// </summary>
+    [System.Diagnostics.CodeAnalysis.MemberNotNull(nameof(renderer), nameof(routing), nameof(rendered), nameof(OutputPeaks))]
     public void Apply(OutputLayout layout) {
         lock (locker) {
-            if (layout.Binaural && SampleRate != VirtualizerFilter.FilterSampleRate) {
+            Notice = null;
+            if (layout.Binaural && bearData == null) {
+                Notice = "Binaural needs the BEAR data file (scripts/fetch-bear-data.sh). Playing in stereo.";
+                layout = OutputLayout.Stereo;
+            } else if (layout.Binaural && bearData!.SampleRate != SampleRate) {
+                Notice = $"Binaural needs a {bearData.SampleRate} Hz file. Playing in stereo.";
                 layout = OutputLayout.Stereo;
             }
 
-            int overheads = 0;
-            Listener.HeadphoneVirtualizer = false;
             if (layout.Binaural) {
-                virtualizer = new VirtualizerFilter();
-                virtualizer.SetLayout(); // Replaces the listener's channels with the virtual speakers
-                virtualizerLimiter = new Normalizer(true) {
-                    decayFactor = 10f * updateRate / SampleRate
+                renderer = new BearRenderer(bearData!, scene.Items, blockSize, SampleRate) {
+                    Pose = headPose
                 };
+                routing = [0, 1];
             } else {
-                virtualizer = null;
-                virtualizerLimiter = null;
-                ReferenceChannel[] references = layout.ToCavernChannels();
-                Channel[] channels = new Channel[references.Length];
-                for (int i = 0; i < channels.Length; i++) {
-                    channels[i] = new Channel(ChannelPrototype.AlternativePositions[(int)references[i]],
-                        references[i] == ReferenceChannel.ScreenLFE);
-                }
-                Listener.ReplaceChannels(channels);
-                overheads = channels.GetOverheadChannelCount();
+                (EarLayout earLayout, routing) = layout.ToEar();
+                renderer = new LoudspeakerRenderer(earLayout, scene.Items, blockSize, SampleRate);
             }
+            rendered = [.. Enumerable.Range(0, renderer.OutputChannels).Select(_ => new float[blockSize])];
 
-            // Same headroom as Cavernize: objects folded into fewer than 4 overheads could clip
-            listener.Volume = HasObjects && overheads < 4 ? .707f : 1;
-            if (Layout != layout) {
+            if (Layout != layout || OutputPeaks == null) {
                 OutputPeaks = new PeakHistory(layout.ChannelCount);
             }
             Layout = layout;
-
             DiscardRenderedAhead();
         }
     }
@@ -198,23 +215,11 @@ public sealed class AdmRenderer : IDisposable {
     bool Plays(int channel) => !muted.Contains(channel) && (solo.IsEmpty || solo.Contains(channel));
 
     /// <summary>
-    /// Make Cavern mute exactly the channels of the file that are not played.
-    /// </summary>
-    void ApplyAudibility() {
-        for (int i = 0; i < renderer.Objects.Count; i++) {
-            renderer.Objects[i].Mute = !Plays(i);
-        }
-        DiscardRenderedAhead();
-    }
-
-    /// <summary>
     /// Forget what was rendered beyond the frames already handed out, after a change it does not reflect.
     /// </summary>
     void DiscardRenderedAhead() {
-        if (pendingFrames != 0) {
-            pendingFrames = 0;
-            reader.Seek(position);
-        }
+        pendingFrames = 0;
+        restart = true;
     }
 
     /// <summary>
@@ -224,11 +229,11 @@ public sealed class AdmRenderer : IDisposable {
     /// <returns>The layout of the frames written to <paramref name="target"/>, interleaved from index 0.</returns>
     public OutputLayout Render(long start, int frames, ref float[] target) {
         lock (locker) {
-            int channels = Layout.ChannelCount;
-            if (target.Length < frames * channels) {
-                target = new float[frames * channels];
+            int outputs = Layout.ChannelCount;
+            if (target.Length < frames * outputs) {
+                target = new float[frames * outputs];
             }
-            Array.Clear(target, 0, frames * channels);
+            Array.Clear(target, 0, frames * outputs);
 
             int skipped = (int)Math.Clamp(-start, 0, frames);
             int available = (int)Math.Clamp(Length - start, 0, frames);
@@ -237,32 +242,29 @@ public sealed class AdmRenderer : IDisposable {
             } else if (available > skipped) {
                 if (start + skipped != position) {
                     position = start + skipped;
-                    pendingFrames = 0;
-                    reader.Seek(position);
+                    DiscardRenderedAhead();
                 }
 
                 int written = skipped;
                 while (written < available) {
                     if (pendingFrames == 0) {
-                        RenderBlock(channels);
+                        RenderBlock(outputs);
                     }
                     int take = Math.Min(available - written, pendingFrames);
-                    Array.Copy(pending, pendingStart * channels, target, written * channels, take * channels);
+                    Array.Copy(pending, pendingStart * outputs, target, written * outputs, take * outputs);
                     pendingStart += take;
                     pendingFrames -= take;
                     written += take;
                 }
                 position = start + available;
             }
-            OutputPeaks.Add(start, target.AsSpan(0, frames * channels));
+            OutputPeaks.Add(start, target.AsSpan(0, frames * outputs));
             return Layout;
         }
     }
 
     public void Dispose() {
         lock (locker) {
-            listener.DetachAllSources();
-            renderer.Dispose();
             reader.Dispose();
         }
     }
@@ -274,56 +276,66 @@ public sealed class AdmRenderer : IDisposable {
         ReadOnlySpan<float> stereo = track.Slice(start, frames, out int offset);
         originalPeaks.Add(start + offset, stereo);
 
-        IReadOnlyList<Speaker> speakers = Layout.Speakers;
-        int channels = speakers.Count;
+        List<Speaker> speakers = [.. Layout.Speakers];
+        int outputs = speakers.Count;
         for (int side = 0; side < OriginalTrack.Channels; side++) {
             int channel = speakers.IndexOf(side == 0 ? Speaker.FrontLeft : Speaker.FrontRight);
             if (channel < 0 || !Plays(side)) {
                 continue; // A layout without a front pair has nowhere to play it
             }
             for (int frame = 0; frame < stereo.Length / OriginalTrack.Channels; frame++) {
-                target[(offset + frame) * channels + channel] = stereo[frame * OriginalTrack.Channels + side];
+                target[(offset + frame) * outputs + channel] = stereo[frame * OriginalTrack.Channels + side];
             }
         }
     }
 
     /// <summary>
-    /// Render the next block of the file into <see cref="pending"/>.
+    /// Render the next frames of the file into <see cref="pending"/>.
     /// </summary>
-    void RenderBlock(int channels) {
-        float[] block = listener.Render(updatesPerBlock);
-        int rendered = Listener.Channels.Length;
-        virtualizer?.Process(block, SampleRate);
-        virtualizerLimiter?.Process(block);
-        pendingStart = 0;
-        pendingFrames = block.Length / rendered;
-
-        if (rendered == channels) {
-            pending = block;
-            return;
+    void RenderBlock(int outputs) {
+        if (restart) {
+            renderer.Reset();
+            readPosition = position;
+            if (readPosition < Length) {
+                reader.Seek(readPosition);
+            }
+            discard = renderer.Latency;
+            restart = false;
         }
 
-        // The virtualizer takes a block for its own virtual speakers and leaves the two ears in the first two channels
-        if (pending.Length != pendingFrames * channels || ReferenceEquals(pending, block)) {
-            pending = new float[pendingFrames * channels];
-        }
-        for (int frame = 0; frame < pendingFrames; frame++) {
-            Array.Copy(block, frame * rendered, pending, frame * channels, channels);
-        }
-    }
+        // The first blocks after a start may be all delay, with nothing to hand out yet
+        do {
+            int frames = (int)Math.Clamp(Length - readPosition, 0, blockSize);
+            if (frames != 0) {
+                reader.ReadBlock(interleaved, 0, (long)frames * SourceChannels);
+            }
+            for (int channel = 0; channel < channels.Length; channel++) {
+                float[] samples = channels[channel];
+                for (int frame = 0; frame < frames; frame++) {
+                    samples[frame] = interleaved[frame * channels.Length + channel];
+                }
+                Array.Clear(samples, frames, blockSize - frames); // Past the end, only the renderer's tail is left to play
+                played[channel] = Plays(channel) ? samples : null;
+            }
+            if (frames != 0) {
+                filePeaks.Add(readPosition, channels, frames);
+            }
 
-    /// <summary>
-    /// A WAVE reader whose renderer reports the source samples it feeds to Cavern.
-    /// </summary>
-    sealed class TappedReader(string path, AdmRenderer owner) : RIFFWaveReader(path) {
-        public override RIFFWaveRenderer CreateRenderer(RIFFWaveDecoder decoder) => new TappedRenderer(decoder, owner);
-    }
+            renderer.Process(played, readPosition, rendered);
+            readPosition += blockSize;
+            pendingStart = Math.Min(discard, blockSize);
+            pendingFrames = blockSize - pendingStart;
+            discard -= pendingStart;
+        } while (pendingFrames == 0);
 
-    sealed class TappedRenderer(RIFFWaveDecoder decoder, AdmRenderer owner) : RIFFWaveRenderer(decoder) {
-        public override void Update(int samples) {
-            long start = stream.Position;
-            base.Update(samples);
-            owner.filePeaks.Add(start, objectSamples, samples);
+        if (pending.Length != blockSize * outputs) {
+            pending = new float[blockSize * outputs];
+        }
+        for (int output = 0; output < outputs; output++) {
+            float[]? source = routing[output] < 0 ? null : rendered[routing[output]];
+            for (int frame = pendingStart; frame < blockSize; frame++) {
+                pending[frame * outputs + output] = source == null ? 0 : source[frame];
+            }
         }
     }
 }

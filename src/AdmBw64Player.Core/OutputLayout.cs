@@ -1,6 +1,6 @@
 using System.Numerics;
 
-using Cavern.Channels;
+using AdmBw64Player.Ear;
 
 namespace AdmBw64Player;
 
@@ -34,7 +34,7 @@ public enum Speaker {
 }
 
 /// <summary>
-/// What Cavern renders to: a set of loudspeakers, or two headphone channels through the virtualizer.
+/// What is rendered to: a set of loudspeakers, or two headphone channels through the binaural renderer.
 /// Channels are always interleaved in ascending mask bit order, the order mpv derives from the mask.
 /// </summary>
 public readonly record struct OutputLayout(ulong ChannelMask, bool Binaural) {
@@ -146,41 +146,52 @@ public readonly record struct OutputLayout(ulong ChannelMask, bool Binaural) {
     }
 
     /// <summary>
-    /// Where Cavern should place each stream channel. A lone surround or height pair goes to the sides,
-    /// because that is where Cavern puts them in 5.1 and 5.1.2 regardless of how the device labels them.
+    /// The BS.2051 layout to render with, and for each stream channel the channel of that layout which feeds it,
+    /// or -1 for a loudspeaker the layout has no use for. The layout is the largest one whose loudspeakers
+    /// (other than the LFE) are all there; a lone surround or height pair is used wherever the device says it is.
     /// </summary>
-    public ReferenceChannel[] ToCavernChannels() {
-        bool twoSurroundPairs = Has(Speaker.BackLeft) && Has(Speaker.SideLeft);
-        int heightPairs = (Has(Speaker.TopFrontLeft) ? 1 : 0) + (Has(Speaker.TopSideLeft) ? 1 : 0) + (Has(Speaker.TopBackLeft) ? 1 : 0);
-        bool frontHeights = heightPairs > 1 || twoSurroundPairs;
-        bool rearHeights = heightPairs > 1;
-
-        return [.. Speakers.Select(speaker => speaker switch {
-            Speaker.FrontLeft => ReferenceChannel.FrontLeft,
-            Speaker.FrontRight => ReferenceChannel.FrontRight,
-            Speaker.FrontCenter => ReferenceChannel.FrontCenter,
-            Speaker.Lfe => ReferenceChannel.ScreenLFE,
-            Speaker.BackLeft => twoSurroundPairs ? ReferenceChannel.RearLeft : ReferenceChannel.SideLeft,
-            Speaker.BackRight => twoSurroundPairs ? ReferenceChannel.RearRight : ReferenceChannel.SideRight,
-            Speaker.FrontLeftOfCenter => ReferenceChannel.FrontLeftCenter,
-            Speaker.FrontRightOfCenter => ReferenceChannel.FrontRightCenter,
-            Speaker.BackCenter => ReferenceChannel.RearCenter,
-            Speaker.SideLeft => ReferenceChannel.SideLeft,
-            Speaker.SideRight => ReferenceChannel.SideRight,
-            Speaker.TopCenter => ReferenceChannel.GodsVoice,
-            Speaker.TopFrontLeft => frontHeights ? ReferenceChannel.TopFrontLeft : ReferenceChannel.TopSideLeft,
-            Speaker.TopFrontCenter => ReferenceChannel.TopFrontCenter,
-            Speaker.TopFrontRight => frontHeights ? ReferenceChannel.TopFrontRight : ReferenceChannel.TopSideRight,
-            Speaker.TopBackLeft => rearHeights ? ReferenceChannel.TopRearLeft : ReferenceChannel.TopSideLeft,
-            Speaker.TopBackCenter => ReferenceChannel.TopRearCenter,
-            Speaker.TopBackRight => rearHeights ? ReferenceChannel.TopRearRight : ReferenceChannel.TopSideRight,
-            Speaker.WideLeft => ReferenceChannel.WideLeft,
-            Speaker.WideRight => ReferenceChannel.WideRight,
-            Speaker.TopSideLeft => ReferenceChannel.TopSideLeft,
-            Speaker.TopSideRight => ReferenceChannel.TopSideRight,
-            _ => throw new ArgumentOutOfRangeException(nameof(ChannelMask), speaker, "Not a loudspeaker Cavern can render to.")
-        })];
+    public (EarLayout Layout, int[] Routing) ToEar() {
+        List<Speaker> speakers = [.. Speakers];
+        foreach ((EarLayout layout, Speaker[][] choices) in EarLayouts) {
+            int[] routing = [.. Enumerable.Repeat(-1, speakers.Count)];
+            bool fits = true;
+            for (int channel = 0; channel < choices.Length && fits; channel++) {
+                int at = choices[channel].Select(speaker => speakers.IndexOf(speaker)).FirstOrDefault(index => index >= 0 && routing[index] < 0, -1);
+                if (at >= 0) {
+                    routing[at] = channel;
+                } else {
+                    fits = layout.Channels[channel].IsLfe; // Without a subwoofer the LFE has nowhere to go, as in stereo
+                }
+            }
+            if (fits) {
+                return (layout, routing);
+            }
+        }
+        throw new ArgumentOutOfRangeException(nameof(ChannelMask), ChannelMask, "A layout needs at least the front left and right loudspeakers.");
     }
+
+    /// <summary>
+    /// The layouts to choose from, largest first, with the loudspeakers that can serve as each of their channels.
+    /// 7.1.2 is not in BS.2051: like the EAR Production Suite, it is 7.1 with a pair of height loudspeakers from 22.2,
+    /// here the ones at the sides, which is where its common definition puts them.
+    /// </summary>
+    static readonly (EarLayout Layout, Speaker[][] Choices)[] EarLayouts = [
+        (Bs2051.Get("4+7+0"), [.. SevenOne, [Speaker.TopFrontLeft], [Speaker.TopFrontRight], [Speaker.TopBackLeft], [Speaker.TopBackRight]]),
+        (new EarLayout("2+7+0", [.. Bs2051.Get("0+7+0").Channels,
+            .. Bs2051.Get("9+10+3").Channels.Where(channel => channel.Name is "U+090" or "U-090")]),
+            [.. SevenOne, [Speaker.TopSideLeft, Speaker.TopFrontLeft], [Speaker.TopSideRight, Speaker.TopFrontRight]]),
+        (Bs2051.Get("4+5+0"), [.. FiveOne, [Speaker.TopFrontLeft], [Speaker.TopFrontRight], [Speaker.TopBackLeft], [Speaker.TopBackRight]]),
+        (Bs2051.Get("0+7+0"), SevenOne),
+        (Bs2051.Get("2+5+0"), [.. FiveOne, [Speaker.TopFrontLeft, Speaker.TopSideLeft], [Speaker.TopFrontRight, Speaker.TopSideRight]]),
+        (Bs2051.Get("0+5+0"), FiveOne),
+        (Bs2051.Get("0+2+0"), [[Speaker.FrontLeft], [Speaker.FrontRight]])
+    ];
+
+    static Speaker[][] FiveOne => [[Speaker.FrontLeft], [Speaker.FrontRight], [Speaker.FrontCenter], [Speaker.Lfe],
+        [Speaker.BackLeft, Speaker.SideLeft], [Speaker.BackRight, Speaker.SideRight]];
+
+    static Speaker[][] SevenOne => [[Speaker.FrontLeft], [Speaker.FrontRight], [Speaker.FrontCenter], [Speaker.Lfe],
+        [Speaker.SideLeft], [Speaker.SideRight], [Speaker.BackLeft], [Speaker.BackRight]];
 
     bool Has(Speaker speaker) => (ChannelMask & (1UL << (int)speaker)) != 0;
 

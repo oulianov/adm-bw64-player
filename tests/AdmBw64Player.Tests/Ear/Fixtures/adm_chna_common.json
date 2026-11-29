@@ -1,0 +1,412 @@
+{
+ "channels": 13,
+ "chna": [
+  [
+   1,
+   "ATU_00000001",
+   "AT_00010001_01",
+   "AP_0001000f"
+  ],
+  [
+   2,
+   "ATU_00000002",
+   "AT_00010002_01",
+   "AP_0001000f"
+  ],
+  [
+   3,
+   "ATU_00000003",
+   "AT_00010003_01",
+   "AP_0001000f"
+  ],
+  [
+   4,
+   "ATU_00000004",
+   "AT_00010004_01",
+   "AP_0001000f"
+  ],
+  [
+   5,
+   "ATU_00000005",
+   "AT_0001000a_01",
+   "AP_0001000f"
+  ],
+  [
+   6,
+   "ATU_00000006",
+   "AT_0001000b_01",
+   "AP_0001000f"
+  ],
+  [
+   7,
+   "ATU_00000007",
+   "AT_0001001c_01",
+   "AP_0001000f"
+  ],
+  [
+   8,
+   "ATU_00000008",
+   "AT_0001001d_01",
+   "AP_0001000f"
+  ],
+  [
+   9,
+   "ATU_00000009",
+   "AT_00040101_01",
+   "AP_00040011"
+  ],
+  [
+   10,
+   "ATU_0000000A",
+   "AT_00040102_01",
+   "AP_00040011"
+  ],
+  [
+   11,
+   "ATU_0000000B",
+   "AT_00040103_01",
+   "AP_00040011"
+  ],
+  [
+   12,
+   "ATU_0000000C",
+   "AT_00040104_01",
+   "AP_00040011"
+  ],
+  [
+   13,
+   "ATU_0000000D",
+   "AT_00010003_01",
+   "AP_00010001"
+  ]
+ ],
+ "names": [
+  "FrontLeft",
+  "FrontRight",
+  "FrontCentre",
+  "LowFrequencyEffects",
+  "SideLeft",
+  "SideRight",
+  "BackLeftMid",
+  "BackRightMid",
+  "N3D_ACN_0",
+  "N3D_ACN_1",
+  "N3D_ACN_2",
+  "N3D_ACN_3",
+  "FrontCentre"
+ ],
+ "items": [
+  {
+   "type": "speakers",
+   "channel": 0,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:M+030"
+   ],
+   "polar": [
+    [
+     30.0,
+     null,
+     null
+    ],
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_0001000f"
+  },
+  {
+   "type": "speakers",
+   "channel": 1,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:M-030"
+   ],
+   "polar": [
+    [
+     -30.0,
+     null,
+     null
+    ],
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_0001000f"
+  },
+  {
+   "type": "speakers",
+   "channel": 2,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:M+000"
+   ],
+   "polar": [
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_0001000f"
+  },
+  {
+   "type": "speakers",
+   "channel": 3,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:LFE"
+   ],
+   "polar": [
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     -30.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": 120.0,
+   "highPass": null,
+   "pack": "AP_0001000f"
+  },
+  {
+   "type": "speakers",
+   "channel": 4,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:M+090"
+   ],
+   "polar": [
+    [
+     90.0,
+     null,
+     null
+    ],
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_0001000f"
+  },
+  {
+   "type": "speakers",
+   "channel": 5,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:M-090"
+   ],
+   "polar": [
+    [
+     -90.0,
+     null,
+     null
+    ],
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_0001000f"
+  },
+  {
+   "type": "speakers",
+   "channel": 6,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:M+135"
+   ],
+   "polar": [
+    [
+     135.0,
+     null,
+     null
+    ],
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_0001000f"
+  },
+  {
+   "type": "speakers",
+   "channel": 7,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:M-135"
+   ],
+   "polar": [
+    [
+     -135.0,
+     null,
+     null
+    ],
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_0001000f"
+  },
+  {
+   "type": "hoa",
+   "channels": [
+    8,
+    9,
+    10,
+    11
+   ],
+   "orders": [
+    0,
+    1,
+    1,
+    1
+   ],
+   "degrees": [
+    0,
+    -1,
+    0,
+    1
+   ],
+   "normalization": "N3D",
+   "nfcRefDist": 0.0,
+   "screenRef": false
+  },
+  {
+   "type": "speakers",
+   "channel": 12,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:M+000"
+   ],
+   "polar": [
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_00010001"
+  }
+ ]
+}

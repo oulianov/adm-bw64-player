@@ -85,7 +85,7 @@ public class AdmRendererTests {
 
     [TestMethod]
     public void BinauralReachesBothEarsWhereStereoFeedsOneSpeaker() {
-        using AdmRenderer renderer = new(fixture.Path, OutputLayout.BinauralHeadphones);
+        using AdmRenderer renderer = new(fixture.Path, OutputLayout.BinauralHeadphones, BearFile.Required);
         Assert.AreEqual(OutputLayout.BinauralHeadphones, renderer.Layout);
 
         float[] ears = Energies(renderer, early, block);

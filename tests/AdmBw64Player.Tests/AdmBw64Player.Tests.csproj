@@ -13,6 +13,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Ear\Fixtures\**" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\src\AdmBw64Player.Core\AdmBw64Player.Core.csproj" />
   </ItemGroup>
 </Project>

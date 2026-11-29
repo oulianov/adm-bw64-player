@@ -4,3 +4,6 @@
 [submodule "mpv-cavern"]
 	path = mpv-cavern
 	url = git@github.com:oulianov/mpv-cavern.git
+[submodule "ear-production-suite"]
+	path = ear-production-suite
+	url = git@github.com:ebu/ear-production-suite.git

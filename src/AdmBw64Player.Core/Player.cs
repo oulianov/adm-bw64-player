@@ -2,10 +2,12 @@ using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Text.Json;
 
+using AdmBw64Player.Ear;
+
 namespace AdmBw64Player;
 
 /// <summary>
-/// Plays ADM BW64 files: Cavern renders them for whatever the system currently outputs to,
+/// Plays ADM BW64 files: they are rendered for whatever the system currently outputs to,
 /// mpv-cavern pulls that render through its CavernPipe decoder and plays it.
 /// </summary>
 public sealed class Player : IDisposable {
@@ -160,6 +162,31 @@ public sealed class Player : IDisposable {
     /// </summary>
     public string? Warning { get; private set; }
 
+    /// <summary>
+    /// Follow a head tracker that sends its orientation over OSC to <see cref="HeadTracker.DefaultPort"/>,
+    /// like the EAR Production Suite does. Only the binaural render turns with the head.
+    /// </summary>
+    public bool HeadTracking {
+        get => headTracker != null;
+        set {
+            if (value == HeadTracking) {
+                return;
+            }
+            headTracker?.Dispose();
+            headTracker = null;
+            headPose = new(default, 1, 0, 0, 0);
+            if (value) {
+                try {
+                    headTracker = new HeadTracker(HeadTracker.DefaultPort, OnHeadPose);
+                } catch (System.Net.Sockets.SocketException e) {
+                    Warn($"Head tracking cannot listen on port {HeadTracker.DefaultPort}: {e.Message}");
+                }
+            }
+            OnHeadPose(headPose);
+            Changed?.Invoke();
+        }
+    }
+
     OutputLayout TargetLayout => layoutOverride ?? Device?.Layout ?? OutputLayout.Stereo;
 
     readonly RenderPipeServer server = new();
@@ -167,14 +194,27 @@ public sealed class Player : IDisposable {
     readonly MpvPlayer mpv;
     readonly IDisposable? deviceWatch;
     readonly object locker = new();
+    readonly BearData? bearData;
     AdmRenderer? renderer;
     OriginalTrack? original;
+    HeadTracker? headTracker;
+    HeadPose headPose = new(default, 1, 0, 0, 0);
     long positionTime;
     bool ended, disposed;
 
     /// <param name="mpvExecutable">Path of the mpv-cavern binary, see <see cref="MpvPlayer.FindExecutable"/></param>
-    public Player(string mpvExecutable) {
+    /// <param name="bearDataPath">Path of the BEAR data file the binaural render needs, see <see cref="FindBearData"/>.
+    /// Without it, headphones get stereo.</param>
+    public Player(string mpvExecutable, string? bearDataPath = null) {
         this.mpvExecutable = mpvExecutable;
+        if (bearDataPath != null) {
+            try {
+                bearData = BearData.Load(bearDataPath);
+            } catch (Exception e) when (e is IOException or InvalidDataException or JsonException) {
+                // Everything but binaural still works, so say why binaural will not instead of refusing to start
+                Warning = $"The BEAR data file could not be read, binaural is unavailable. {e.Message}";
+            }
+        }
         Device = OutputDevice.Current();
         server.Failed += e => Warn(e.Message);
         try {
@@ -193,11 +233,31 @@ public sealed class Player : IDisposable {
     }
 
     /// <summary>
-    /// Start playing a file. Throws when Cavern cannot read it.
+    /// Find the impulse responses for the binaural render: the ADMBW64_BEAR_DATA environment variable, a "bear" folder
+    /// next to the app, or the output of scripts/fetch-bear-data.sh in a source checkout. The full set is preferred.
+    /// </summary>
+    public static string? FindBearData() {
+        string? configured = Environment.GetEnvironmentVariable("ADMBW64_BEAR_DATA");
+        if (!string.IsNullOrEmpty(configured)) {
+            return File.Exists(configured) ? configured : null;
+        }
+
+        for (DirectoryInfo? folder = new(AppContext.BaseDirectory); folder != null; folder = folder.Parent) {
+            foreach (string name in bearDataNames) {
+                string[] candidates = [Path.Combine(folder.FullName, "bear", name), Path.Combine(folder.FullName, "build", "bear", name)];
+                if (candidates.FirstOrDefault(File.Exists) is string found) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Start playing a file. Throws when it cannot be read.
     /// </summary>
     public void Open(string path) {
         lock (locker) {
-            // Cavern's layout is process-wide, the previous renderer has to go before the next one is set up
             mpv.Command("stop");
             server.Renderer = null;
             renderer?.Dispose();
@@ -209,10 +269,13 @@ public sealed class Player : IDisposable {
             playOriginal = false;
 
             try {
-                renderer = new AdmRenderer(path, TargetLayout);
+                renderer = new AdmRenderer(path, TargetLayout, bearData) {
+                    HeadPose = headPose
+                };
             } finally {
                 Changed?.Invoke();
             }
+            Warning = renderer.Notice;
             server.Renderer = renderer;
             FilePath = path;
             HasObjects = renderer.HasObjects;
@@ -279,6 +342,7 @@ public sealed class Player : IDisposable {
 
     public void Dispose() {
         disposed = true;
+        headTracker?.Dispose();
         deviceWatch?.Dispose();
         mpv.Dispose();
         server.Dispose();
@@ -300,9 +364,19 @@ public sealed class Player : IDisposable {
         lock (locker) {
             if (renderer != null && renderer.Layout != TargetLayout) {
                 renderer.Apply(TargetLayout);
+                Warning = renderer.Notice ?? Warning;
             }
         }
         Changed?.Invoke();
+    }
+
+    void OnHeadPose(HeadPose pose) {
+        lock (locker) {
+            headPose = pose;
+            if (renderer != null) {
+                renderer.HeadPose = pose;
+            }
+        }
     }
 
     void OnMpvProperty(string name, JsonElement value) {
@@ -336,4 +410,6 @@ public sealed class Player : IDisposable {
     }
 
     static readonly string[] observed = ["time-pos", "pause", "eof-reached", "audio-out-params"];
+
+    static readonly string[] bearDataNames = ["default.tf", "default_small.tf"];
 }

@@ -1,0 +1,210 @@
+{
+ "channels": 5,
+ "chna": [
+  [
+   3,
+   "ATU_00000001",
+   "AT_00031001_01",
+   "AP_00031001"
+  ],
+  [
+   1,
+   "ATU_00000002",
+   "AT_00011002_01",
+   "AP_00011001"
+  ],
+  [
+   2,
+   "ATU_00000003",
+   "AT_00011001_01",
+   "AP_00011001"
+  ],
+  [
+   4,
+   "ATU_00000004",
+   "AT_00010001_01",
+   "AP_00010002"
+  ],
+  [
+   5,
+   "ATU_00000005",
+   "AT_00010002_01",
+   "AP_00010002"
+  ]
+ ],
+ "names": [
+  "Far",
+  "Near",
+  "Fly",
+  "FrontLeft",
+  "FrontRight"
+ ],
+ "items": [
+  {
+   "type": "objects",
+   "channel": 2,
+   "blocks": [
+    {
+     "start": 0.0,
+     "end": 4.0,
+     "interpolationLength": null,
+     "cartesian": false,
+     "position": [
+      90.0,
+      45.0,
+      1.0
+     ],
+     "width": 0.0,
+     "height": 0.0,
+     "depth": 0.0,
+     "gain": 1.0,
+     "diffuse": 0.0
+    },
+    {
+     "start": 4.0,
+     "end": 8.0,
+     "interpolationLength": null,
+     "cartesian": false,
+     "position": [
+      -90.0,
+      45.0,
+      1.0
+     ],
+     "width": 0.0,
+     "height": 0.0,
+     "depth": 0.0,
+     "gain": 1.0,
+     "diffuse": 0.0
+    }
+   ]
+  },
+  {
+   "type": "speakers",
+   "channel": 1,
+   "labels": [
+    "M+060"
+   ],
+   "polar": [
+    [
+     60.0,
+     null,
+     null
+    ],
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_00011001"
+  },
+  {
+   "type": "speakers",
+   "channel": 0,
+   "labels": [
+    "M-060"
+   ],
+   "polar": [
+    [
+     -60.0,
+     null,
+     null
+    ],
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     2.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_00011001"
+  },
+  {
+   "type": "speakers",
+   "channel": 3,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:M+030"
+   ],
+   "polar": [
+    [
+     30.0,
+     null,
+     null
+    ],
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_00010002"
+  },
+  {
+   "type": "speakers",
+   "channel": 4,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:M-030"
+   ],
+   "polar": [
+    [
+     -30.0,
+     null,
+     null
+    ],
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_00010002"
+  }
+ ]
+}

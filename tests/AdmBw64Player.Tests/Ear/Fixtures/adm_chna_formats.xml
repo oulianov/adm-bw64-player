@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ebuCoreMain>
+<coreMetadata>
+<format>
+<audioFormatExtended>
+<audioPackFormat audioPackFormatID="AP_00031001" audioPackFormatName="Fly" typeLabel="0003" typeDefinition="Objects"><audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef></audioPackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00031001" audioChannelFormatName="Fly" typeLabel="0003" typeDefinition="Objects">
+  <audioBlockFormat audioBlockFormatID="AB_00031001_00000001" rtime="00:00:00.00000" duration="00:00:04.00000"><position coordinate="azimuth">90.0</position><position coordinate="elevation">45.0</position></audioBlockFormat>
+  <audioBlockFormat audioBlockFormatID="AB_00031001_00000002" rtime="00:00:04.00000" duration="00:00:04.00000"><position coordinate="azimuth">-90.0</position><position coordinate="elevation">45.0</position></audioBlockFormat>
+</audioChannelFormat>
+<audioStreamFormat audioStreamFormatID="AS_00031001" audioStreamFormatName="PCM_Fly" formatLabel="0001" formatDefinition="PCM"><audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef><audioTrackFormatIDRef>AT_00031001_01</audioTrackFormatIDRef></audioStreamFormat>
+<audioTrackFormat audioTrackFormatID="AT_00031001_01" audioTrackFormatName="PCM_Fly" formatLabel="0001" formatDefinition="PCM"><audioStreamFormatIDRef>AS_00031001</audioStreamFormatIDRef></audioTrackFormat>
+<audioPackFormat audioPackFormatID="AP_00011001" audioPackFormatName="Pair" typeLabel="0001" typeDefinition="DirectSpeakers"><audioChannelFormatIDRef>AC_00011001</audioChannelFormatIDRef><audioChannelFormatIDRef>AC_00011002</audioChannelFormatIDRef></audioPackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00011001" audioChannelFormatName="Near" typeLabel="0001" typeDefinition="DirectSpeakers">
+  <audioBlockFormat audioBlockFormatID="AB_00011001_00000001"><speakerLabel>M+060</speakerLabel><position coordinate="azimuth">60.0</position><position coordinate="elevation">0.0</position></audioBlockFormat>
+</audioChannelFormat>
+<audioStreamFormat audioStreamFormatID="AS_00011001" audioStreamFormatName="PCM_Near" formatLabel="0001" formatDefinition="PCM"><audioChannelFormatIDRef>AC_00011001</audioChannelFormatIDRef><audioTrackFormatIDRef>AT_00011001_01</audioTrackFormatIDRef></audioStreamFormat>
+<audioTrackFormat audioTrackFormatID="AT_00011001_01" audioTrackFormatName="PCM_Near" formatLabel="0001" formatDefinition="PCM"><audioStreamFormatIDRef>AS_00011001</audioStreamFormatIDRef></audioTrackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00011002" audioChannelFormatName="Far" typeLabel="0001" typeDefinition="DirectSpeakers">
+  <audioBlockFormat audioBlockFormatID="AB_00011002_00000001"><speakerLabel>M-060</speakerLabel><position coordinate="azimuth">-60.0</position><position coordinate="elevation">0.0</position><position coordinate="distance">2.0</position></audioBlockFormat>
+</audioChannelFormat>
+<audioStreamFormat audioStreamFormatID="AS_00011002" audioStreamFormatName="PCM_Far" formatLabel="0001" formatDefinition="PCM"><audioChannelFormatIDRef>AC_00011002</audioChannelFormatIDRef><audioTrackFormatIDRef>AT_00011002_01</audioTrackFormatIDRef></audioStreamFormat>
+<audioTrackFormat audioTrackFormatID="AT_00011002_01" audioTrackFormatName="PCM_Far" formatLabel="0001" formatDefinition="PCM"><audioStreamFormatIDRef>AS_00011002</audioStreamFormatIDRef></audioTrackFormat>
+</audioFormatExtended>
+</format>
+</coreMetadata>
+</ebuCoreMain>

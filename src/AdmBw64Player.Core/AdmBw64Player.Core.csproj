@@ -15,4 +15,8 @@
   <ItemGroup>
     <InternalsVisibleTo Include="AdmBw64Player.Tests" />
   </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Ear\Resources\**" />
+  </ItemGroup>
 </Project>

@@ -1,0 +1,719 @@
+{
+ "channels": 24,
+ "chna": [
+  [
+   1,
+   "ATU_00000001",
+   "AT_00010001_01",
+   "AP_00010003"
+  ],
+  [
+   2,
+   "ATU_00000002",
+   "AT_00010002_01",
+   "AP_00010003"
+  ],
+  [
+   3,
+   "ATU_00000003",
+   "AT_00010003_01",
+   "AP_00010003"
+  ],
+  [
+   4,
+   "ATU_00000004",
+   "AT_00010004_01",
+   "AP_00010003"
+  ],
+  [
+   5,
+   "ATU_00000005",
+   "AT_00010005_01",
+   "AP_00010003"
+  ],
+  [
+   6,
+   "ATU_00000006",
+   "AT_00010006_01",
+   "AP_00010003"
+  ],
+  [
+   7,
+   "ATU_00000007",
+   "AT_00011001_01",
+   "AP_00011001"
+  ],
+  [
+   8,
+   "ATU_00000008",
+   "AT_00011002_01",
+   "AP_00011001"
+  ],
+  [
+   9,
+   "ATU_00000009",
+   "AT_00011003_01",
+   "AP_00011001"
+  ],
+  [
+   10,
+   "ATU_0000000A",
+   "AT_00031001_01",
+   "AP_00031001"
+  ],
+  [
+   11,
+   "ATU_0000000B",
+   "AT_00031002_01",
+   "AP_00031002"
+  ],
+  [
+   12,
+   "ATU_0000000C",
+   "AT_00031003_01",
+   "AP_00031003"
+  ],
+  [
+   13,
+   "ATU_0000000D",
+   "AT_00031004_01",
+   "AP_00031003"
+  ],
+  [
+   14,
+   "ATU_0000000E",
+   "AT_00031005_01",
+   "AP_00031005"
+  ],
+  [
+   15,
+   "ATU_0000000F",
+   "AT_00010001_01",
+   "AP_00010002"
+  ],
+  [
+   16,
+   "ATU_00000010",
+   "AT_00040001_01",
+   "AP_00040001"
+  ],
+  [
+   17,
+   "ATU_00000011",
+   "AT_00040002_01",
+   "AP_00040001"
+  ],
+  [
+   18,
+   "ATU_00000012",
+   "AT_00040003_01",
+   "AP_00040001"
+  ],
+  [
+   19,
+   "ATU_00000013",
+   "AT_00040004_01",
+   "AP_00040001"
+  ],
+  [
+   20,
+   "ATU_00000014",
+   "AT_00041001_01",
+   "AP_00041001"
+  ],
+  [
+   21,
+   "ATU_00000015",
+   "AT_00041002_01",
+   "AP_00041001"
+  ],
+  [
+   22,
+   "ATU_00000016",
+   "AT_00041003_01",
+   "AP_00041002"
+  ]
+ ],
+ "names": [
+  "FrontLeft",
+  "FrontRight",
+  "FrontCentre",
+  "LowFrequencyEffects",
+  "SurroundLeft",
+  "SurroundRight",
+  "StageLeft",
+  "StageEdge",
+  "StageSub",
+  "Narrator",
+  "Lead Guitar",
+  "Piano",
+  "Piano",
+  "Guitar Echo",
+  "FrontLeft",
+  "SN3D_ACN_0",
+  "SN3D_ACN_1",
+  "SN3D_ACN_2",
+  "SN3D_ACN_3",
+  "Close W",
+  "Close Y",
+  "Close X",
+  null,
+  null
+ ],
+ "items": [
+  {
+   "type": "speakers",
+   "channel": 0,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:M+030"
+   ],
+   "polar": [
+    [
+     30.0,
+     null,
+     null
+    ],
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_00010003"
+  },
+  {
+   "type": "speakers",
+   "channel": 1,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:M-030"
+   ],
+   "polar": [
+    [
+     -30.0,
+     null,
+     null
+    ],
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_00010003"
+  },
+  {
+   "type": "speakers",
+   "channel": 2,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:M+000"
+   ],
+   "polar": [
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_00010003"
+  },
+  {
+   "type": "speakers",
+   "channel": 3,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:LFE"
+   ],
+   "polar": [
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     -30.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": 120.0,
+   "highPass": null,
+   "pack": "AP_00010003"
+  },
+  {
+   "type": "speakers",
+   "channel": 4,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:M+110"
+   ],
+   "polar": [
+    [
+     110.0,
+     null,
+     null
+    ],
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_00010003"
+  },
+  {
+   "type": "speakers",
+   "channel": 5,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:M-110"
+   ],
+   "polar": [
+    [
+     -110.0,
+     null,
+     null
+    ],
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_00010003"
+  },
+  {
+   "type": "speakers",
+   "channel": 6,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:M+030",
+    "M+045"
+   ],
+   "polar": [
+    [
+     32.5,
+     25.0,
+     40.0
+    ],
+    [
+     5.0,
+     null,
+     10.0
+    ],
+    [
+     1.0,
+     0.5,
+     2.0
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_00011001"
+  },
+  {
+   "type": "speakers",
+   "channel": 7,
+   "labels": [],
+   "polar": [
+    [
+     -29.0,
+     null,
+     null
+    ],
+    [
+     12.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    "right",
+    "top"
+   ],
+   "lowPass": null,
+   "highPass": 80.0,
+   "pack": "AP_00011001"
+  },
+  {
+   "type": "speakers",
+   "channel": 8,
+   "labels": [
+    "SUB"
+   ],
+   "polar": null,
+   "cartesian": [
+    [
+     -0.5,
+     -1.0,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ],
+    [
+     -1.0,
+     null,
+     -0.5
+    ]
+   ],
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": 100.0,
+   "highPass": null,
+   "pack": "AP_00011001"
+  },
+  {
+   "type": "objects",
+   "channel": 9,
+   "blocks": [
+    {
+     "start": 2.0,
+     "end": 3.5,
+     "interpolationLength": null,
+     "cartesian": false,
+     "position": [
+      -30.0,
+      10.0,
+      0.8
+     ],
+     "width": 20.0,
+     "height": 10.0,
+     "depth": 0.2,
+     "gain": 0.5,
+     "diffuse": 0.25
+    },
+    {
+     "start": 3.5,
+     "end": 4.0,
+     "interpolationLength": 0.2,
+     "cartesian": false,
+     "position": [
+      45.0,
+      0.0,
+      1.0
+     ],
+     "width": 0.0,
+     "height": 0.0,
+     "depth": 0.0,
+     "gain": 1.0,
+     "diffuse": 0.0
+    },
+    {
+     "start": 4.0,
+     "end": 5.0,
+     "interpolationLength": 0.0,
+     "cartesian": false,
+     "position": [
+      180.0,
+      -90.0,
+      0.0
+     ],
+     "width": 0.0,
+     "height": 0.0,
+     "depth": 0.0,
+     "gain": 1.0,
+     "diffuse": 0.0
+    },
+    {
+     "start": 5.0,
+     "end": 7.0,
+     "interpolationLength": null,
+     "cartesian": false,
+     "position": [
+      -180.0,
+      90.0,
+      1.0
+     ],
+     "width": 0.0,
+     "height": 0.0,
+     "depth": 0.0,
+     "gain": 1.0,
+     "diffuse": 0.0
+    },
+    {
+     "start": 8.0,
+     "end": 9.0,
+     "interpolationLength": null,
+     "cartesian": false,
+     "position": [
+      10.0,
+      20.0,
+      1.0
+     ],
+     "width": 0.0,
+     "height": 0.0,
+     "depth": 0.0,
+     "gain": 2.0,
+     "diffuse": 0.0
+    }
+   ]
+  },
+  {
+   "type": "objects",
+   "channel": 10,
+   "blocks": [
+    {
+     "start": 60.5,
+     "end": 70.5,
+     "interpolationLength": 0.0,
+     "cartesian": true,
+     "position": [
+      -0.5,
+      0.95,
+      0.25
+     ],
+     "width": 0.1,
+     "height": 0.2,
+     "depth": 0.3,
+     "gain": 1.0,
+     "diffuse": 0.0
+    },
+    {
+     "start": 70.5,
+     "end": 90.5,
+     "interpolationLength": null,
+     "cartesian": true,
+     "position": [
+      1.0,
+      -1.0,
+      0.0
+     ],
+     "width": 0.0,
+     "height": 0.0,
+     "depth": 0.0,
+     "gain": 0.25,
+     "diffuse": 1.0
+    }
+   ]
+  },
+  {
+   "type": "objects",
+   "channel": 13,
+   "blocks": [
+    {
+     "start": 5.0,
+     "end": null,
+     "interpolationLength": null,
+     "cartesian": true,
+     "position": [
+      0.0,
+      -1.0,
+      1.0
+     ],
+     "width": 0.0,
+     "height": 0.0,
+     "depth": 0.0,
+     "gain": 1.0,
+     "diffuse": 0.0
+    }
+   ]
+  },
+  {
+   "type": "objects",
+   "channel": 11,
+   "blocks": [
+    {
+     "start": 0.0,
+     "end": null,
+     "interpolationLength": null,
+     "cartesian": false,
+     "position": [
+      30.0,
+      0.0,
+      1.0
+     ],
+     "width": 15.0,
+     "height": 0.0,
+     "depth": 0.0,
+     "gain": 1.0,
+     "diffuse": 0.0
+    }
+   ]
+  },
+  {
+   "type": "objects",
+   "channel": 12,
+   "blocks": [
+    {
+     "start": 0.0,
+     "end": null,
+     "interpolationLength": null,
+     "cartesian": false,
+     "position": [
+      -30.0,
+      0.0,
+      1.0
+     ],
+     "width": 0.0,
+     "height": 0.0,
+     "depth": 0.0,
+     "gain": 1.0,
+     "diffuse": 0.0
+    }
+   ]
+  },
+  {
+   "type": "speakers",
+   "channel": 14,
+   "labels": [
+    "urn:itu:bs:2051:0:speaker:M+030"
+   ],
+   "polar": [
+    [
+     30.0,
+     null,
+     null
+    ],
+    [
+     0.0,
+     null,
+     null
+    ],
+    [
+     1.0,
+     null,
+     null
+    ]
+   ],
+   "cartesian": null,
+   "edgeLock": [
+    null,
+    null
+   ],
+   "lowPass": null,
+   "highPass": null,
+   "pack": "AP_00010002"
+  },
+  {
+   "type": "hoa",
+   "channels": [
+    15,
+    16,
+    17,
+    18
+   ],
+   "orders": [
+    0,
+    1,
+    1,
+    1
+   ],
+   "degrees": [
+    0,
+    -1,
+    0,
+    1
+   ],
+   "normalization": "SN3D",
+   "nfcRefDist": 0.0,
+   "screenRef": false
+  },
+  {
+   "type": "hoa",
+   "channels": [
+    19,
+    20,
+    21
+   ],
+   "orders": [
+    0,
+    1,
+    1
+   ],
+   "degrees": [
+    0,
+    -1,
+    1
+   ],
+   "normalization": "N3D",
+   "nfcRefDist": 2.0,
+   "screenRef": true
+  }
+ ]
+}

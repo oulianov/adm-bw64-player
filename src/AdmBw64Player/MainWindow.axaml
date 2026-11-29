@@ -55,12 +55,18 @@
       <TextBlock Grid.Row="1" Grid.Column="1" Name="OutputText" Text="{Binding OutputText}" VerticalAlignment="Center" />
 
       <TextBlock Grid.Row="2" Grid.Column="0" Text="Layout" VerticalAlignment="Center" />
-      <ComboBox Grid.Row="2" Grid.Column="1"
-                Name="LayoutSelector"
-                MinWidth="200"
-                ItemsSource="{Binding LayoutChoices}"
-                SelectedIndex="{Binding LayoutChoice, Mode=TwoWay}"
-                IsEnabled="{Binding Ready}" />
+      <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" Spacing="16">
+        <ComboBox Name="LayoutSelector"
+                  MinWidth="200"
+                  ItemsSource="{Binding LayoutChoices}"
+                  SelectedIndex="{Binding LayoutChoice, Mode=TwoWay}"
+                  IsEnabled="{Binding Ready}" />
+        <CheckBox Name="HeadTrackingBox"
+                  Content="Head tracking (OSC, port 8000)"
+                  ToolTip.Tip="Turns the binaural render with a head tracker that sends its orientation over OSC."
+                  IsChecked="{Binding HeadTracking, Mode=TwoWay}"
+                  IsEnabled="{Binding Ready}" />
+      </StackPanel>
 
       <TextBlock Grid.Row="3" Grid.Column="0" Text="Compare" VerticalAlignment="Center" />
       <StackPanel Grid.Row="3" Grid.Column="1" Orientation="Horizontal" Spacing="12">

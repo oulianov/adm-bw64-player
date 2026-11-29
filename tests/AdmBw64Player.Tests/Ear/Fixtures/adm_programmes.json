@@ -1,0 +1,81 @@
+{
+ "channels": 4,
+ "chna": [
+  [
+   1,
+   "ATU_00000001",
+   "AT_00031001_01",
+   "AP_00031001"
+  ],
+  [
+   2,
+   "ATU_00000002",
+   "AT_00031002_01",
+   "AP_00031002"
+  ],
+  [
+   3,
+   "ATU_00000003",
+   "AT_00031003_01",
+   "AP_00031003"
+  ],
+  [
+   4,
+   "ATU_00000004",
+   "AT_00031004_01",
+   "AP_00031004"
+  ]
+ ],
+ "names": [
+  "English",
+  null,
+  null,
+  "Effects"
+ ],
+ "items": [
+  {
+   "type": "objects",
+   "channel": 0,
+   "blocks": [
+    {
+     "start": 0.0,
+     "end": null,
+     "interpolationLength": null,
+     "cartesian": false,
+     "position": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "width": 0.0,
+     "height": 0.0,
+     "depth": 0.0,
+     "gain": 1.0,
+     "diffuse": 0.0
+    }
+   ]
+  },
+  {
+   "type": "objects",
+   "channel": 3,
+   "blocks": [
+    {
+     "start": 0.0,
+     "end": null,
+     "interpolationLength": null,
+     "cartesian": false,
+     "position": [
+      30.0,
+      0.0,
+      1.0
+     ],
+     "width": 0.0,
+     "height": 0.0,
+     "depth": 0.0,
+     "gain": 1.0,
+     "diffuse": 0.0
+    }
+   ]
+  }
+ ]
+}

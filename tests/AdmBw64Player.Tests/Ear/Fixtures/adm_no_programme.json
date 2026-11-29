@@ -1,0 +1,96 @@
+{
+ "channels": 3,
+ "chna": [
+  [
+   1,
+   "ATU_00000001",
+   "AT_00031001_01",
+   "AP_00031001"
+  ],
+  [
+   2,
+   "ATU_00000002",
+   "AT_00031002_01",
+   "AP_00031002"
+  ],
+  [
+   3,
+   "ATU_00000003",
+   "AT_00031003_01",
+   "AP_00031003"
+  ]
+ ],
+ "names": [
+  "Outer",
+  "Inner",
+  "Other"
+ ],
+ "items": [
+  {
+   "type": "objects",
+   "channel": 0,
+   "blocks": [
+    {
+     "start": 0.0,
+     "end": null,
+     "interpolationLength": null,
+     "cartesian": false,
+     "position": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "width": 0.0,
+     "height": 0.0,
+     "depth": 0.0,
+     "gain": 1.0,
+     "diffuse": 0.0
+    }
+   ]
+  },
+  {
+   "type": "objects",
+   "channel": 1,
+   "blocks": [
+    {
+     "start": 1.0,
+     "end": null,
+     "interpolationLength": null,
+     "cartesian": false,
+     "position": [
+      10.0,
+      0.0,
+      1.0
+     ],
+     "width": 0.0,
+     "height": 0.0,
+     "depth": 0.0,
+     "gain": 1.0,
+     "diffuse": 0.0
+    }
+   ]
+  },
+  {
+   "type": "objects",
+   "channel": 2,
+   "blocks": [
+    {
+     "start": 0.0,
+     "end": null,
+     "interpolationLength": null,
+     "cartesian": false,
+     "position": [
+      20.0,
+      0.0,
+      1.0
+     ],
+     "width": 0.0,
+     "height": 0.0,
+     "depth": 0.0,
+     "gain": 1.0,
+     "diffuse": 0.0
+    }
+   ]
+  }
+ ]
+}

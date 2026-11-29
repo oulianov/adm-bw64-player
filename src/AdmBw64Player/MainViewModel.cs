@@ -97,6 +97,18 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable {
         }
     }
 
+    /// <summary>
+    /// Turn the binaural render with a head tracker that sends its orientation over OSC.
+    /// </summary>
+    public bool HeadTracking {
+        get => player?.HeadTracking ?? false;
+        set {
+            if (player != null) {
+                player.HeadTracking = value;
+            }
+        }
+    }
+
     public string SourceTitle {
         get {
             if (player?.SourcePeaks is not PeakHistory peaks) {
@@ -245,7 +257,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable {
             return;
         }
         try {
-            player = new Player(mpv);
+            player = new Player(mpv, Player.FindBearData());
         } catch (Exception e) when (e is IOException or Win32Exception) {
             failure = "The audio engine could not start. " + e.Message;
             return;
@@ -261,7 +273,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable {
             failure = null;
             player.Open(path);
         } catch (Exception e) {
-            // Cavern throws its own exception types for files it cannot parse
+            // The readers throw their own exception types for files they cannot parse
             failure = $"{Path.GetFileName(path)} could not be opened. {e.Message}";
         }
         Refresh();

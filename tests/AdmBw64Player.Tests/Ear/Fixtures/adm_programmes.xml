@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ebuCoreMain xmlns="urn:ebu:metadata-schema:ebuCore_2014">
+<coreMetadata>
+<format>
+<audioFormatExtended>
+<audioProgramme audioProgrammeID="APR_1002" audioProgrammeName="Commentary"><audioContentIDRef>ACO_1002</audioContentIDRef></audioProgramme>
+<audioProgramme audioProgrammeID="APR_1001" audioProgrammeName="Main"><audioContentIDRef>ACO_1001</audioContentIDRef></audioProgramme>
+<audioContent audioContentID="ACO_1001" audioContentName="Main"><audioObjectIDRef>AO_1002</audioObjectIDRef><audioObjectIDRef>AO_1001</audioObjectIDRef><audioObjectIDRef>AO_1004</audioObjectIDRef></audioContent>
+<audioContent audioContentID="ACO_1002" audioContentName="Commentary"><audioObjectIDRef>AO_1003</audioObjectIDRef></audioContent>
+<audioObject audioObjectID="AO_1001" audioObjectName="English"><audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000001</audioTrackUIDRef><audioComplementaryObjectIDRef>AO_1002</audioComplementaryObjectIDRef></audioObject>
+<audioPackFormat audioPackFormatID="AP_00031001" audioPackFormatName="English" typeLabel="0003" typeDefinition="Objects"><audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef></audioPackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00031001" audioChannelFormatName="English" typeLabel="0003" typeDefinition="Objects">
+  <audioBlockFormat audioBlockFormatID="AB_00031001_00000001"><position coordinate="azimuth">0.0</position><position coordinate="elevation">0.0</position></audioBlockFormat>
+</audioChannelFormat>
+<audioStreamFormat audioStreamFormatID="AS_00031001" audioStreamFormatName="PCM_English" formatLabel="0001" formatDefinition="PCM"><audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef><audioTrackFormatIDRef>AT_00031001_01</audioTrackFormatIDRef></audioStreamFormat>
+<audioTrackFormat audioTrackFormatID="AT_00031001_01" audioTrackFormatName="PCM_English" formatLabel="0001" formatDefinition="PCM"><audioStreamFormatIDRef>AS_00031001</audioStreamFormatIDRef></audioTrackFormat>
+<audioTrackUID UID="ATU_00000001" sampleRate="48000" bitDepth="24"><audioTrackFormatIDRef>AT_00031001_01</audioTrackFormatIDRef><audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef></audioTrackUID>
+<audioObject audioObjectID="AO_1002" audioObjectName="French"><audioPackFormatIDRef>AP_00031002</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000002</audioTrackUIDRef></audioObject>
+<audioPackFormat audioPackFormatID="AP_00031002" audioPackFormatName="French" typeLabel="0003" typeDefinition="Objects"><audioChannelFormatIDRef>AC_00031002</audioChannelFormatIDRef></audioPackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00031002" audioChannelFormatName="French" typeLabel="0003" typeDefinition="Objects">
+  <audioBlockFormat audioBlockFormatID="AB_00031002_00000001"><position coordinate="azimuth">10.0</position><position coordinate="elevation">0.0</position></audioBlockFormat>
+</audioChannelFormat>
+<audioStreamFormat audioStreamFormatID="AS_00031002" audioStreamFormatName="PCM_French" formatLabel="0001" formatDefinition="PCM"><audioChannelFormatIDRef>AC_00031002</audioChannelFormatIDRef><audioTrackFormatIDRef>AT_00031002_01</audioTrackFormatIDRef></audioStreamFormat>
+<audioTrackFormat audioTrackFormatID="AT_00031002_01" audioTrackFormatName="PCM_French" formatLabel="0001" formatDefinition="PCM"><audioStreamFormatIDRef>AS_00031002</audioStreamFormatIDRef></audioTrackFormat>
+<audioTrackUID UID="ATU_00000002" sampleRate="48000" bitDepth="24"><audioTrackFormatIDRef>AT_00031002_01</audioTrackFormatIDRef><audioPackFormatIDRef>AP_00031002</audioPackFormatIDRef></audioTrackUID>
+<audioObject audioObjectID="AO_1003" audioObjectName="Commentary"><audioPackFormatIDRef>AP_00031003</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000003</audioTrackUIDRef></audioObject>
+<audioPackFormat audioPackFormatID="AP_00031003" audioPackFormatName="Commentary" typeLabel="0003" typeDefinition="Objects"><audioChannelFormatIDRef>AC_00031003</audioChannelFormatIDRef></audioPackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00031003" audioChannelFormatName="Commentary" typeLabel="0003" typeDefinition="Objects">
+  <audioBlockFormat audioBlockFormatID="AB_00031003_00000001"><position coordinate="azimuth">20.0</position><position coordinate="elevation">0.0</position></audioBlockFormat>
+</audioChannelFormat>
+<audioStreamFormat audioStreamFormatID="AS_00031003" audioStreamFormatName="PCM_Commentary" formatLabel="0001" formatDefinition="PCM"><audioChannelFormatIDRef>AC_00031003</audioChannelFormatIDRef><audioTrackFormatIDRef>AT_00031003_01</audioTrackFormatIDRef></audioStreamFormat>
+<audioTrackFormat audioTrackFormatID="AT_00031003_01" audioTrackFormatName="PCM_Commentary" formatLabel="0001" formatDefinition="PCM"><audioStreamFormatIDRef>AS_00031003</audioStreamFormatIDRef></audioTrackFormat>
+<audioTrackUID UID="ATU_00000003" sampleRate="48000" bitDepth="24"><audioTrackFormatIDRef>AT_00031003_01</audioTrackFormatIDRef><audioPackFormatIDRef>AP_00031003</audioPackFormatIDRef></audioTrackUID>
+<audioObject audioObjectID="AO_1004" audioObjectName="Effects"><audioPackFormatIDRef>AP_00031004</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000004</audioTrackUIDRef></audioObject>
+<audioPackFormat audioPackFormatID="AP_00031004" audioPackFormatName="Effects" typeLabel="0003" typeDefinition="Objects"><audioChannelFormatIDRef>AC_00031004</audioChannelFormatIDRef></audioPackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00031004" audioChannelFormatName="Effects" typeLabel="0003" typeDefinition="Objects">
+  <audioBlockFormat audioBlockFormatID="AB_00031004_00000001"><position coordinate="azimuth">30.0</position><position coordinate="elevation">0.0</position></audioBlockFormat>
+</audioChannelFormat>
+<audioStreamFormat audioStreamFormatID="AS_00031004" audioStreamFormatName="PCM_Effects" formatLabel="0001" formatDefinition="PCM"><audioChannelFormatIDRef>AC_00031004</audioChannelFormatIDRef><audioTrackFormatIDRef>AT_00031004_01</audioTrackFormatIDRef></audioStreamFormat>
+<audioTrackFormat audioTrackFormatID="AT_00031004_01" audioTrackFormatName="PCM_Effects" formatLabel="0001" formatDefinition="PCM"><audioStreamFormatIDRef>AS_00031004</audioStreamFormatIDRef></audioTrackFormat>
+<audioTrackUID UID="ATU_00000004" sampleRate="48000" bitDepth="24"><audioTrackFormatIDRef>AT_00031004_01</audioTrackFormatIDRef><audioPackFormatIDRef>AP_00031004</audioPackFormatIDRef></audioTrackUID>
+</audioFormatExtended>
+</format>
+</coreMetadata>
+</ebuCoreMain>

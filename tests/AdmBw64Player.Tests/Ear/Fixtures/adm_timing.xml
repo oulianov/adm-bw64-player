@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ebuCoreMain xmlns="urn:ebu:metadata-schema:ebuCore_2016">
+<coreMetadata>
+<format>
+<audioFormatExtended>
+<audioObject audioObjectID="AO_1001" audioObjectName="Rounded" start="00:00:10.00000" duration="00:00:01.10000"><audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000001</audioTrackUIDRef></audioObject>
+<audioPackFormat audioPackFormatID="AP_00031001" audioPackFormatName="Rounded" typeLabel="0003" typeDefinition="Objects"><audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef></audioPackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00031001" audioChannelFormatName="Rounded" typeLabel="0003" typeDefinition="Objects">
+  <audioBlockFormat audioBlockFormatID="AB_00031001_00000001" rtime="00:00:00.00000" duration="00:00:00.33333"><position coordinate="azimuth">0.0</position><position coordinate="elevation">0.0</position></audioBlockFormat>
+  <audioBlockFormat audioBlockFormatID="AB_00031001_00000002" rtime="00:00:00.33334" duration="00:00:00.33334"><position coordinate="azimuth">10.0</position><position coordinate="elevation">0.0</position></audioBlockFormat>
+  <audioBlockFormat audioBlockFormatID="AB_00031001_00000003" rtime="00:00:00.66667" duration="00:00:00.50000"><position coordinate="azimuth">20.0</position><position coordinate="elevation">0.0</position><jumpPosition interpolationLength="0.6">1</jumpPosition></audioBlockFormat>
+</audioChannelFormat>
+<audioStreamFormat audioStreamFormatID="AS_00031001" audioStreamFormatName="PCM_Rounded" formatLabel="0001" formatDefinition="PCM"><audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef><audioTrackFormatIDRef>AT_00031001_01</audioTrackFormatIDRef></audioStreamFormat>
+<audioTrackFormat audioTrackFormatID="AT_00031001_01" audioTrackFormatName="PCM_Rounded" formatLabel="0001" formatDefinition="PCM"><audioStreamFormatIDRef>AS_00031001</audioStreamFormatIDRef></audioTrackFormat>
+<audioTrackUID UID="ATU_00000001" sampleRate="48000" bitDepth="24"><audioTrackFormatIDRef>AT_00031001_01</audioTrackFormatIDRef><audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef></audioTrackUID>
+</audioFormatExtended>
+</format>
+</coreMetadata>
+</ebuCoreMain>
