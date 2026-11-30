@@ -333,17 +333,53 @@ public class DodoTests {
     /// <summary>
     /// Against renders of the original engine, made on this machine with the harness in local/dodo/work: an impulse
     /// on one object over a silent 7.1.2 bed, in blocks of 512, at the start or after four blocks. Objects with a size
-    /// are partly decorrelated; in off mode the original is matched to the rounding.
+    /// are partly decorrelated.
     /// </summary>
     [DataTestMethod]
-    [DataRow("front_near", 0.0, 1.0, 0.0, 0.0, BinauralRenderMode.Near, 0, 100)]
-    [DataRow("left_mid", -1.0, 0.0, 0.0, 0.0, BinauralRenderMode.Mid, 0, 100)]
-    [DataRow("tl_far", -1.0, 1.0, 1.0, 0.0, BinauralRenderMode.Far, 0, 100)]
-    [DataRow("sz_front_m2_s0.5", 0.0, 1.0, 0.0, 0.5, BinauralRenderMode.Mid, 2048, 100)]
-    [DataRow("sz_fl_m3_s1", -0.5, 1.0, 0.0, 1.0, BinauralRenderMode.Far, 2048, 100)]
-    [DataRow("sz_upleft_m0_s0.25", -1.0, 0.0, 1.0, 0.25, BinauralRenderMode.Off, 2048, 1e6)]
-    public void AnImpulseComesOutAsFromTheOriginal(string capture, double x, double y, double z, double size, BinauralRenderMode mode,
-        int at, double below) {
+    [DataRow("front_near", 0.0, 1.0, 0.0, 0.0, BinauralRenderMode.Near, 0)]
+    [DataRow("left_mid", -1.0, 0.0, 0.0, 0.0, BinauralRenderMode.Mid, 0)]
+    [DataRow("tl_far", -1.0, 1.0, 1.0, 0.0, BinauralRenderMode.Far, 0)]
+    [DataRow("sz_front_m2_s0.5", 0.0, 1.0, 0.0, 0.5, BinauralRenderMode.Mid, 2048)]
+    [DataRow("sz_fl_m3_s1", -0.5, 1.0, 0.0, 1.0, BinauralRenderMode.Far, 2048)]
+    [DataRow("sz_upleft_m0_s0.25", -1.0, 0.0, 1.0, 0.25, BinauralRenderMode.Off, 2048)]
+    public void AnImpulseComesOutAsFromTheOriginal(string capture, double x, double y, double z, double size, BinauralRenderMode mode, int at) {
+        const int bed = 10;
+        List<RenderItem> items = [];
+        BinauralRenderMode[] modes = new BinauralRenderMode[bed + 1];
+        for (int channel = 0; channel < bed; channel++) {
+            items.Add(channel == 3 ? Lfe(channel) : Object(channel, 0, 1, 0));
+            modes[channel] = channel == 3 ? BinauralRenderMode.Off : BinauralRenderMode.Mid;
+        }
+        items.Add(Object(bed, x, y, z, size: size));
+        modes[bed] = mode;
+        CompareImpulse(capture, items, modes, bed, at);
+    }
+
+    /// <summary>
+    /// A channel of a 7.1.2 bed written as BS.2051 loudspeakers with polar positions, as ADM files and the common
+    /// definitions have it, comes out of the loudspeaker of the original it names: the side surrounds at 90 degrees
+    /// from the side ones, though the ADM's conversion to Cartesian puts them nearer the rear ones.
+    /// </summary>
+    [DataTestMethod]
+    [DataRow("bed_lss", 4)]
+    [DataRow("bed_rss", 5)]
+    [DataRow("bed_lrs", 6)]
+    [DataRow("bed_lts", 8)]
+    public void ABedChannelComesOutAsFromTheOriginalsLoudspeaker(string capture, int fed) {
+        (string Label, double Azimuth, double Elevation)[] bed = [("M+030", 30, 0), ("M-030", -30, 0), ("M+000", 0, 0), ("LFE", 0, -30),
+            ("M+090", 90, 0), ("M-090", -90, 0), ("M+135", 135, 0), ("M-135", -135, 0), ("U+090", 90, 30), ("U-090", -90, 30)];
+        List<RenderItem> items = [.. bed.Select((speaker, channel) => new DirectSpeakersItem(channel, new DirectSpeakersTypeMetadata {
+            SpeakerLabels = ["urn:itu:bs:2051:0:speaker:" + speaker.Label], Polar = new(speaker.Azimuth, speaker.Elevation),
+            LowPass = speaker.Label == "LFE" ? 120 : null })), Object(bed.Length, 0, 1, 0)];
+        BinauralRenderMode[] modes = [.. bed.Select(speaker => speaker.Label == "LFE" ? BinauralRenderMode.Off : BinauralRenderMode.Mid), BinauralRenderMode.Mid];
+        CompareImpulse(capture, items, modes, fed, 0);
+    }
+
+    /// <summary>
+    /// Render an impulse of 0.5 on channel <paramref name="fed"/> at sample <paramref name="at"/>, in blocks of 512 as the
+    /// harness does, and check it against the original's capture.
+    /// </summary>
+    static void CompareImpulse(string capture, List<RenderItem> items, BinauralRenderMode[] modes, int fed, int at) {
         DodoData tables = Data;
         string? path = null;
         for (DirectoryInfo? folder = new(AppContext.BaseDirectory); folder != null && path == null; folder = folder.Parent) {
@@ -357,23 +393,14 @@ public class DodoTests {
         float[] reference = new float[bytes.Length / sizeof(float)];
         Buffer.BlockCopy(bytes, 0, reference, 0, bytes.Length);
 
-        const int frame = 512, bed = 10;
-        List<RenderItem> items = [];
-        BinauralRenderMode[] modes = new BinauralRenderMode[bed + 1];
-        for (int channel = 0; channel < bed; channel++) {
-            items.Add(channel == 3 ? Lfe(channel) : Object(channel, 0, 1, 0));
-            modes[channel] = channel == 3 ? BinauralRenderMode.Off : BinauralRenderMode.Mid;
-        }
-        items.Add(Object(bed, x, y, z, size: size));
-        modes[bed] = mode;
+        const int frame = 512;
         DodoRenderer renderer = new(tables, items, modes, frame, rate);
-
-        float[]?[] input = new float[]?[bed + 1];
+        float[]?[] input = new float[]?[modes.Length];
         float[][] output = [new float[frame], new float[frame]];
         double difference = 0, power = 0;
         for (int b = 0; b < reference.Length / 2 / frame; b++) {
-            input[bed] = new float[frame];
-            input[bed]![at % frame] = b == at / frame ? .5f : 0;
+            input[fed] = new float[frame];
+            input[fed]![at % frame] = b == at / frame ? .5f : 0;
             renderer.Process(input, (long)b * frame, output);
             for (int i = 0; i < frame; i++) {
                 for (int ear = 0; ear < 2; ear++) {
@@ -384,7 +411,8 @@ public class DodoTests {
             }
         }
         Assert.IsTrue(power > 0, "The capture is silent.");
-        Assert.IsTrue(difference < power / below, $"The render is {Decibels(Math.Sqrt(difference / power)):F1} dB away from the original's.");
+        // 60 dB down: bands that leak into each other, which per-band head filters stop cancelling, show up as some 30 dB
+        Assert.IsTrue(difference < power / 1e6, $"The render is {Decibels(Math.Sqrt(difference / power)):F1} dB away from the original's.");
     }
 
     [TestMethod]

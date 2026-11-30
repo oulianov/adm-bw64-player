@@ -838,6 +838,34 @@ func experiments(preset: NSDictionary?) {
     obj("size_width_only_90") { $0.objects[0].params = [25: 90] }
 }
 
+/// --mix <in.f32> <out.f32> [azimuth,elevation,distance per object]: renders a recording held as interleaved float32, a
+/// 7.1.2 bed (L R C LFE Ls Rs Rls Rrs Ltm Rtm) then one mono channel per object, with the preset of --only
+/// (logic-general by default). Writes interleaved stereo float32 of the same length, still delayed by the unit's latency.
+if let at = args.firstIndex(of: "--mix") {
+    let places = args[(at + 3)...].prefix { !$0.hasPrefix("--") }.map { $0.split(separator: ",").map { Float($0)! } }
+    let channels = 10 + places.count
+    guard let data = FileManager.default.contents(atPath: args[at + 1]) else { print("cannot read \(args[at + 1])"); exit(1) }
+    let frames = data.count / 4 / channels
+    var planar = [[Float]](repeating: [Float](repeating: 0, count: frames), count: channels)
+    data.withUnsafeBytes { raw in
+        let samples = raw.bindMemory(to: Float.self)
+        for i in 0..<frames { for c in 0..<channels { planar[c][i] = samples[i * channels + c] } }
+    }
+    var sc = Scenario(name: "mix", group: "mix")
+    sc.bedTag = kAudioChannelLayoutTag_Atmos_7_1_2
+    sc.bedSignals = Array(planar[0..<10])
+    sc.objects = places.enumerated().map { ObjectSpec(azimuth: $1[0], elevation: $1[1], distance: $1[2], signal: planar[10 + $0]) }
+    sc.frames = frames
+    let key = onlyKey ?? "logic-general"
+    let res = run(sc, preset: NSDictionary(contentsOfFile: presetRoot + "/" + presetSets.first { $0.0 == key }!.1))
+    for s in res.steps where s.status != noErr { print("\(s.name): \(s.status)") }
+    var out = [Float](repeating: 0, count: frames * 2)
+    for i in 0..<min(frames, res.l.count) { out[2 * i] = res.l[i]; out[2 * i + 1] = res.r[i] }
+    _ = out.withUnsafeBufferPointer { FileManager.default.createFile(atPath: args[at + 2], contents: Data(buffer: $0)) }
+    print("\(frames) frames, \(places.count) objects, preset \(key)")
+    exit(res.status == noErr ? 0 : 1)
+}
+
 if args.contains("--experiment") {
     let key = onlyKey ?? "logic-general"
     let file = presetSets.first { $0.0 == key }!.1

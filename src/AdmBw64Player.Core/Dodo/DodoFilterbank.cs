@@ -13,7 +13,10 @@ sealed class FilterbankTables {
     /// </summary>
     public const int Latency = windowLength - Hop + 1 + HybridDelay * Hop;
 
-    // The window in the usual form of the SBR filterbank: the file holds it one place earlier
+    // The window, indexed from the newest sample of the history: the original multiplies its i-th value by the i-th
+    // sample from the oldest one (FUN_000c0800 for the analysis, FUN_000c06e8 for the synthesis: window block j against
+    // the history block of age 9 - j). The table is not quite symmetric (the values at 127 and 255 have the sign
+    // opposite to those at 511 and 383), so it has to be read backwards rather than shifted by one
     public readonly float[] Window = new float[windowLength];
     public readonly float[] AnalysisPreCos = new float[size], AnalysisPreSin = new float[size];
     public readonly float[] AnalysisPostCos = new float[QmfBands], AnalysisPostSin = new float[QmfBands];
@@ -26,7 +29,9 @@ sealed class FilterbankTables {
     readonly int[] reversed = new int[size];
 
     public FilterbankTables(DodoData data) {
-        Array.Copy(data.QmfPrototype, 0, Window, 1, windowLength - 1);
+        for (int n = 0; n < windowLength; n++) {
+            Window[n] = data.QmfPrototype[windowLength - 1 - n];
+        }
         for (int n = 0; n < size; n++) {
             (AnalysisPreSin[n], AnalysisPreCos[n]) = MathF.SinCos(MathF.PI * n / size);
             (double sin, double cos) = Math.SinCos(Math.PI * (2 * n - 255) / 256);

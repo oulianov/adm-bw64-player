@@ -83,6 +83,15 @@ public sealed class DodoRenderer : IBlockRenderer {
     // Boxed, so that a pose is replaced as a whole when set from another thread
     volatile object pose = new HeadPose(default, 1, 0, 0, 0);
 
+    // The loudspeakers of a 7.1.2 bed by their BS.2051 labels, where the renderer's room has them (x right, y front,
+    // z up). Their polar positions would not find them: the ADM's conversion to Cartesian puts M+090 at y = -0.52,
+    // nearer the rear loudspeakers than the side ones. M+110, the surround of a 5.1 bed, is the side loudspeaker too.
+    static readonly Dictionary<string, Vec3> bedLabels = new(StringComparer.OrdinalIgnoreCase) {
+        ["M+030"] = new(-1, 1, 0), ["M-030"] = new(1, 1, 0), ["M+000"] = new(0, 1, 0),
+        ["M+090"] = new(-1, 0, 0), ["M-090"] = new(1, 0, 0), ["M+110"] = new(-1, 0, 0), ["M-110"] = new(1, 0, 0),
+        ["M+135"] = new(-1, -1, 0), ["M-135"] = new(1, -1, 0), ["U+090"] = new(-1, 0, 1), ["U-090"] = new(1, 0, 1),
+    };
+
     readonly DodoData data;
     readonly int sampleRate;
     readonly FilterbankTables tables;
@@ -171,7 +180,14 @@ public sealed class DodoRenderer : IBlockRenderer {
                     bool lfe = DodoMetadata.IsLfe(metadata);
                     Vec3 position = metadata.Cartesian is { } c ? new(c.X, c.Y, c.Z) : metadata.Polar is { } p ?
                         Conversion.PointPolarToCart(new(p.Azimuth, p.Elevation, p.Distance)).ToVector() : new(0, 1, 0);
-                    // A bed channel is rendered from where the renderer has its loudspeaker, whatever the file says: the closest one
+                    foreach (string label in metadata.SpeakerLabels) {
+                        if (bedLabels.TryGetValue(label[(label.LastIndexOf(':') + 1)..], out Vec3 named)) {
+                            position = named;
+                            break;
+                        }
+                    }
+                    // A bed channel is rendered from where the renderer has its loudspeaker, whatever the file says: the one
+                    // its label names, or else the closest one
                     (float X, float Y, float Z) closest = data.BedPositions.MinBy(bed =>
                         (bed.X - position.X) * (bed.X - position.X) + (bed.Y - position.Y) * (bed.Y - position.Y) + (bed.Z - position.Z) * (bed.Z - position.Z));
                     sources.Add(new(speaker.Channel, lfe ? offMode : ModeOf(speaker.Channel), lfe, null, new(closest.X, closest.Y, closest.Z), tables));
