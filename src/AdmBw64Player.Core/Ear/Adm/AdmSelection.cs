@@ -112,7 +112,7 @@ static class AdmSelection {
         AdmPack root = allocated.Pack.Root;
         AdmObject? audioObject = objectPath?[^1];
         bool mute = objectPath?.Any(parent => parent.Mute) ?? false;
-        (AdmPack Pack, IReadOnlyList<AdmChannel> Channels)? bed = root.Type == AdmType.DirectSpeakers ? DolbyBed.Match(adm, root) : null;
+        (AdmPack Pack, IReadOnlyList<AdmChannel> Channels)? bed = root.Type == AdmType.DirectSpeakers ? DodoBed.Match(adm, root) : null;
 
         List<int> hoaChannels = [], orders = [], degrees = [];
         for (int i = 0; i < allocated.Tracks.Count; i++) {
@@ -130,7 +130,7 @@ static class AdmSelection {
                     names[fileChannel] = audioObject?.Name is { Length: > 0 } objectName ? objectName : channel.Name;
                     break;
                 case AdmType.DirectSpeakers when !mute:
-                    // A Dolby bed channel is rendered as the channel of the common definitions it stands for
+                    // A Dodo bed channel is rendered as the channel of the common definitions it stands for
                     AdmChannel speaker = bed?.Channels[i] ?? channel;
                     items.Add(new DirectSpeakersItem(fileChannel, speaker.Blocks[0].Speakers! with {
                         LowPass = speaker.LowPass,

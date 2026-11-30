@@ -61,6 +61,12 @@
                   ItemsSource="{Binding LayoutChoices}"
                   SelectedIndex="{Binding LayoutChoice, Mode=TwoWay}"
                   IsEnabled="{Binding Ready}" />
+        <TextBlock Text="Binaural render" VerticalAlignment="Center" />
+        <ComboBox Name="RenderModeSelector"
+                  MinWidth="170"
+                  ItemsSource="{Binding RenderModeChoices}"
+                  SelectedIndex="{Binding RenderModeChoice, Mode=TwoWay}"
+                  IsEnabled="{Binding Ready}" />
         <CheckBox Name="HeadTrackingBox"
                   Content="Head tracking (OSC, port 8000)"
                   ToolTip.Tip="Turns the binaural render with a head tracker that sends its orientation over OSC."

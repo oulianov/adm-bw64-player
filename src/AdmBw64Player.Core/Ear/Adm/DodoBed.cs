@@ -6,7 +6,7 @@ namespace AdmBw64Player.Ear;
 /// treated as the pack of the common definitions it stands for, the way the EAR Production Suite does
 /// (cartesianspeakerlayouts.cpp).
 /// </summary>
-static class DolbyBed {
+static class DodoBed {
     // The role of each channel, by its name without "RoomCentric" or its speaker label without "RC_".
     // A 5.1 bed calls its surrounds Ls and Rs or Lss and Rss, depending on the tool that wrote it.
     static readonly Dictionary<string, string> roles = new(StringComparer.OrdinalIgnoreCase) {
@@ -36,7 +36,7 @@ static class DolbyBed {
 
     /// <summary>
     /// The pack of the common definitions a bed stands for and, for each channel of the bed in order,
-    /// the channel of the common definitions to render it as. Null when the pack is not a Dolby bed.
+    /// the channel of the common definitions to render it as. Null when the pack is not a Dodo bed.
     /// </summary>
     public static (AdmPack Pack, IReadOnlyList<AdmChannel> Channels)? Match(AdmDocument adm, AdmPack pack) {
         if (pack.IsCommon || pack.Packs.Count != 0) {

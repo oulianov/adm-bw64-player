@@ -2,6 +2,8 @@ using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Text.Json;
 
+using AdmBw64Player.Apap;
+using AdmBw64Player.Dodo;
 using AdmBw64Player.Ear;
 
 namespace AdmBw64Player;
@@ -187,6 +189,34 @@ public sealed class Player : IDisposable {
         }
     }
 
+    /// <summary>
+    /// The renderer used for binaural: the BEAR, or the approximation of Dodo's or of Apap's when its data is there.
+    /// </summary>
+    public RenderMode RenderMode {
+        get => renderMode;
+        set {
+            lock (locker) {
+                renderMode = value;
+                if (renderer != null) {
+                    renderer.Mode = value;
+                    Warning = renderer.Notice ?? Warning;
+                }
+            }
+            Changed?.Invoke();
+        }
+    }
+    RenderMode renderMode;
+
+    /// <summary>
+    /// The Dodo render mode can be chosen: its tables were found.
+    /// </summary>
+    public bool HasDodoData => dodoData != null;
+
+    /// <summary>
+    /// The Apap render mode can be chosen: its filters and presets were found.
+    /// </summary>
+    public bool HasApapData => apapData != null;
+
     OutputLayout TargetLayout => layoutOverride ?? Device?.Layout ?? OutputLayout.Stereo;
 
     readonly RenderPipeServer server = new();
@@ -195,6 +225,8 @@ public sealed class Player : IDisposable {
     readonly IDisposable? deviceWatch;
     readonly object locker = new();
     readonly BearData? bearData;
+    readonly DodoData? dodoData;
+    readonly ApapData? apapData;
     AdmRenderer? renderer;
     OriginalTrack? original;
     HeadTracker? headTracker;
@@ -205,8 +237,24 @@ public sealed class Player : IDisposable {
     /// <param name="mpvExecutable">Path of the mpv-cavern binary, see <see cref="MpvPlayer.FindExecutable"/></param>
     /// <param name="bearDataPath">Path of the BEAR data file the binaural render needs, see <see cref="FindBearData"/>.
     /// Without it, headphones get stereo.</param>
-    public Player(string mpvExecutable, string? bearDataPath = null) {
+    /// <param name="dodoDataFolder">Folder of the filters for <see cref="RenderMode.Dodo"/>, see <see cref="FindDodoData"/>.</param>
+    /// <param name="apapDataFolder">Folder of the filters for <see cref="RenderMode.Apap"/>, see <see cref="FindApapData"/>.</param>
+    public Player(string mpvExecutable, string? bearDataPath = null, string? dodoDataFolder = null, string? apapDataFolder = null) {
         this.mpvExecutable = mpvExecutable;
+        if (apapDataFolder != null) {
+            try {
+                apapData = ApapData.Load(apapDataFolder);
+            } catch (Exception e) when (e is IOException or InvalidDataException) {
+                Warning = $"The Apap render mode is unavailable. {e.Message}";
+            }
+        }
+        if (dodoDataFolder != null) {
+            try {
+                dodoData = DodoData.Load(dodoDataFolder);
+            } catch (Exception e) when (e is IOException or InvalidDataException or JsonException or FormatException) {
+                Warning = $"The Dodo render mode is unavailable. {e.Message}";
+            }
+        }
         if (bearDataPath != null) {
             try {
                 bearData = BearData.Load(bearDataPath);
@@ -254,6 +302,32 @@ public sealed class Player : IDisposable {
     }
 
     /// <summary>
+    /// Find the filters of the Dodo render mode, which are never part of this project: the folder of the
+    /// ADMBW64_DODO_DATA environment variable, or local/filters in a source checkout, when it holds dodo.json.
+    /// </summary>
+    public static string? FindDodoData() => FindFilters("ADMBW64_DODO_DATA", DodoData.FileName);
+
+    /// <summary>
+    /// Find the filters of the Apap render mode, which are never part of this project: the folder of the
+    /// ADMBW64_APAP_DATA environment variable, or local/filters in a source checkout, when it holds apap.json.
+    /// </summary>
+    public static string? FindApapData() => FindFilters("ADMBW64_APAP_DATA", ApapData.FileName);
+
+    static string? FindFilters(string variable, string file) {
+        string? configured = Environment.GetEnvironmentVariable(variable);
+        if (!string.IsNullOrEmpty(configured)) {
+            return File.Exists(Path.Combine(configured, file)) ? configured : null;
+        }
+        for (DirectoryInfo? folder = new(AppContext.BaseDirectory); folder != null; folder = folder.Parent) {
+            string local = Path.Combine(folder.FullName, "local", "filters");
+            if (File.Exists(Path.Combine(local, file))) {
+                return local;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
     /// Start playing a file. Throws when it cannot be read.
     /// </summary>
     public void Open(string path) {
@@ -269,8 +343,9 @@ public sealed class Player : IDisposable {
             playOriginal = false;
 
             try {
-                renderer = new AdmRenderer(path, TargetLayout, bearData) {
-                    HeadPose = headPose
+                renderer = new AdmRenderer(path, TargetLayout, bearData, dodoData, apapData) {
+                    HeadPose = headPose,
+                    Mode = renderMode
                 };
             } finally {
                 Changed?.Invoke();

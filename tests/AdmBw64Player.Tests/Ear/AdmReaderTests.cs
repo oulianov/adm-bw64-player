@@ -50,8 +50,8 @@ public class AdmReaderTests {
     }
 
     [TestMethod]
-    public void DolbyBed712BecomesTheCommonDefinitions712Pack() {
-        (string? axml, byte[] chna, _) = Fixture("dolby_712");
+    public void DodoBed712BecomesTheCommonDefinitions712Pack() {
+        (string? axml, byte[] chna, _) = Fixture("dodo_712");
 
         AdmScene scene = AdmReader.Parse(axml, chna, 12, sampleRate);
 
@@ -77,8 +77,8 @@ public class AdmReaderTests {
     }
 
     [TestMethod]
-    public void DolbyBed71BecomesTheCommonDefinitions71Pack() {
-        (string? axml, byte[] chna, _) = Fixture("dolby_71");
+    public void DodoBed71BecomesTheCommonDefinitions71Pack() {
+        (string? axml, byte[] chna, _) = Fixture("dodo_71");
 
         AdmScene scene = AdmReader.Parse(axml, chna, 8, sampleRate);
 
@@ -90,8 +90,8 @@ public class AdmReaderTests {
     [DataTestMethod]
     [DataRow("SideSurround", "ss", DisplayName = "Surrounds named as the EAR Production Suite expects")]
     [DataRow("Surround", "s", DisplayName = "Surrounds named Ls and Rs")]
-    public void DolbyBed51BecomesTheCommonDefinitions51Pack(string surroundName, string surroundLabel) {
-        (string? axml, byte[] chna, _) = Fixture("dolby_51");
+    public void DodoBed51BecomesTheCommonDefinitions51Pack(string surroundName, string surroundLabel) {
+        (string? axml, byte[] chna, _) = Fixture("dodo_51");
         axml = axml!.Replace("SideSurround", surroundName).Replace("RC_Lss", "RC_L" + surroundLabel).Replace("RC_Rss", "RC_R" + surroundLabel);
 
         AdmScene scene = AdmReader.Parse(axml, chna, 6, sampleRate);
@@ -103,7 +103,7 @@ public class AdmReaderTests {
 
     [TestMethod]
     public void BedWithAnUnknownChannelKeepsItsOwnPositions() {
-        (string? axml, byte[] chna, _) = Fixture("dolby_51");
+        (string? axml, byte[] chna, _) = Fixture("dodo_51");
         axml = axml!.Replace("RoomCentricLeftSideSurround", "Balcony").Replace("RC_Lss", "BAL");
 
         AdmScene scene = AdmReader.Parse(axml, chna, 6, sampleRate);

@@ -1,10 +1,34 @@
 using System.Collections.Immutable;
 
+using AdmBw64Player.Apap;
+using AdmBw64Player.Dodo;
 using AdmBw64Player.Ear;
 using Cavern.Format;
 using Cavern.Format.Common;
 
 namespace AdmBw64Player;
+
+/// <summary>
+/// Which renderer makes the binaural render. Loudspeakers are always rendered like the EBU ADM Renderer.
+/// </summary>
+public enum RenderMode {
+    /// <summary>
+    /// The BEAR, as in the EAR Production Suite: virtual loudspeakers through measured room responses.
+    /// </summary>
+    Bear,
+
+    /// <summary>
+    /// An approximation of Dodo's headphone render: per-band gains for each sound's direction, a synthetic room
+    /// whose amount follows each sound's near, mid or far setting, and the LFE kept.
+    /// </summary>
+    Dodo,
+
+    /// <summary>
+    /// An approximation of the render of Apap's spatial mixer: measured head filters for each sound's direction,
+    /// the bed from virtual loudspeakers, a measured room, and the LFE kept.
+    /// </summary>
+    Apap
+}
 
 /// <summary>
 /// Renders any sample range of an ADM BW64 file to the active <see cref="OutputLayout"/>, the way the
@@ -38,9 +62,28 @@ public sealed class AdmRenderer : IDisposable {
     public OutputLayout Layout { get; private set; }
 
     /// <summary>
-    /// Why <see cref="Layout"/> is not the layout that was asked for, if it is not.
+    /// Why <see cref="Layout"/> or <see cref="Mode"/> is not what was asked for, if it is not.
     /// </summary>
     public string? Notice { get; private set; }
+
+    /// <summary>
+    /// The renderer used for binaural. Changing it takes effect on the frames requested from then on.
+    /// </summary>
+    public RenderMode Mode {
+        get => mode;
+        set {
+            lock (locker) {
+                mode = value;
+                Apply(requested);
+            }
+        }
+    }
+    RenderMode mode;
+
+    /// <summary>
+    /// The layout last asked for, which <see cref="Layout"/> may have had to replace.
+    /// </summary>
+    OutputLayout requested;
 
     /// <summary>
     /// Where the listener's head is turned, which the binaural render follows.
@@ -52,6 +95,10 @@ public sealed class AdmRenderer : IDisposable {
                 headPose = value;
                 if (renderer is BearRenderer bear) {
                     bear.Pose = value;
+                } else if (renderer is DodoRenderer dodo) {
+                    dodo.Pose = value;
+                } else if (renderer is ApapRenderer apap) {
+                    apap.Pose = value;
                 }
             }
         }
@@ -113,6 +160,9 @@ public sealed class AdmRenderer : IDisposable {
     readonly AudioReader reader;
     readonly AdmScene scene;
     readonly BearData? bearData;
+    readonly DodoData? dodoData;
+    readonly ApapData? apapData;
+    readonly string path;
     readonly object locker = new();
 
     /// <summary>
@@ -153,8 +203,13 @@ public sealed class AdmRenderer : IDisposable {
     bool restart = true;
 
     /// <param name="bearData">Impulse responses for the binaural render; without them it is replaced by stereo.</param>
-    public AdmRenderer(string path, OutputLayout layout, BearData? bearData = null) {
+    /// <param name="dodoData">Tables for <see cref="RenderMode.Dodo"/>; without them that mode is replaced by the BEAR.</param>
+    /// <param name="apapData">Filters for <see cref="RenderMode.Apap"/>; without them that mode is replaced by the BEAR.</param>
+    public AdmRenderer(string path, OutputLayout layout, BearData? bearData = null, DodoData? dodoData = null, ApapData? apapData = null) {
         this.bearData = bearData;
+        this.dodoData = dodoData;
+        this.apapData = apapData;
+        this.path = path;
         scene = AdmReader.Read(path);
         reader = new RIFFWaveReader(path);
         try {
@@ -181,8 +236,29 @@ public sealed class AdmRenderer : IDisposable {
     [System.Diagnostics.CodeAnalysis.MemberNotNull(nameof(renderer), nameof(routing), nameof(rendered), nameof(OutputPeaks))]
     public void Apply(OutputLayout layout) {
         lock (locker) {
+            requested = layout;
             Notice = null;
-            if (layout.Binaural && bearData == null) {
+            bool dodo = layout.Binaural && mode == RenderMode.Dodo;
+            if (dodo && dodoData == null) {
+                Notice = "The Dodo render mode needs its filters in local/filters. Using the BEAR.";
+                dodo = false;
+            } else if (dodo && dodoData!.SampleRate != SampleRate) {
+                Notice = $"The Dodo render mode needs a {dodoData.SampleRate} Hz file. Using the BEAR.";
+                dodo = false;
+            }
+
+            bool apap = layout.Binaural && mode == RenderMode.Apap;
+            if (apap && apapData == null) {
+                Notice = "The Apap render mode needs its filters in local/filters. Using the BEAR.";
+                apap = false;
+            } else if (apap && apapData!.SampleRate != SampleRate) {
+                Notice = $"The Apap render mode needs a {apapData.SampleRate} Hz file. Using the BEAR.";
+                apap = false;
+            }
+
+            if (dodo || apap) {
+                // Its own data is enough: the BEAR's is not needed
+            } else if (layout.Binaural && bearData == null) {
                 Notice = "Binaural needs the BEAR data file (scripts/fetch-bear-data.sh). Playing in stereo.";
                 layout = OutputLayout.Stereo;
             } else if (layout.Binaural && bearData!.SampleRate != SampleRate) {
@@ -190,7 +266,17 @@ public sealed class AdmRenderer : IDisposable {
                 layout = OutputLayout.Stereo;
             }
 
-            if (layout.Binaural) {
+            if (dodo) {
+                renderer = new DodoRenderer(dodoData!, scene.Items, DodoMetadata.ReadRenderModes(path, scene), blockSize, SampleRate) {
+                    Pose = headPose
+                };
+                routing = [0, 1];
+            } else if (apap) {
+                renderer = new ApapRenderer(apapData!, scene.Items, blockSize, SampleRate) {
+                    Pose = headPose
+                };
+                routing = [0, 1];
+            } else if (layout.Binaural) {
                 renderer = new BearRenderer(bearData!, scene.Items, blockSize, SampleRate) {
                     Pose = headPose
                 };

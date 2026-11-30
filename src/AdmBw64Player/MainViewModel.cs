@@ -109,6 +109,32 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable {
         }
     }
 
+    /// <summary>
+    /// Renderers to choose from for binaural. The Dodo and Apap ones are only offered when their data is on this machine.
+    /// </summary>
+    /// <remarks>Always the same list: a new one on every read would make the selector reset its selection.</remarks>
+    public IReadOnlyList<string> RenderModeChoices => renderModeNames[RenderModeSet];
+
+    // The lists for each combination of data found (1 for Dodo's, 2 for Apap's), and the mode of each of their entries
+    static readonly IReadOnlyList<string>[] renderModeNames = [
+        ["BEAR"], ["BEAR", "Dodo (approximate)"], ["BEAR", "Apap (approximate)"], ["BEAR", "Dodo (approximate)", "Apap (approximate)"],
+    ];
+    static readonly RenderMode[][] renderModeSets = [
+        [RenderMode.Bear], [RenderMode.Bear, RenderMode.Dodo], [RenderMode.Bear, RenderMode.Apap], [RenderMode.Bear, RenderMode.Dodo, RenderMode.Apap],
+    ];
+
+    int RenderModeSet => (player is { HasDodoData: true } ? 1 : 0) | (player is { HasApapData: true } ? 2 : 0);
+
+    public int RenderModeChoice {
+        get => Math.Max(0, Array.IndexOf(renderModeSets[RenderModeSet], player?.RenderMode ?? RenderMode.Bear));
+        set {
+            RenderMode[] modes = renderModeSets[RenderModeSet];
+            if (player != null && value >= 0 && value < modes.Length && modes[value] != player.RenderMode) {
+                player.RenderMode = modes[value];
+            }
+        }
+    }
+
     public string SourceTitle {
         get {
             if (player?.SourcePeaks is not PeakHistory peaks) {
@@ -257,7 +283,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable {
             return;
         }
         try {
-            player = new Player(mpv, Player.FindBearData());
+            player = new Player(mpv, Player.FindBearData(), Player.FindDodoData(), Player.FindApapData());
         } catch (Exception e) when (e is IOException or Win32Exception) {
             failure = "The audio engine could not start. " + e.Message;
             return;

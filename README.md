@@ -29,6 +29,9 @@ EBU ADM Renderer (Recommendation ITU-R BS.2127), headphones with the BEAR, the B
 - **Head tracking.** With the box ticked, the binaural render turns with a head tracker that sends its orientation
   over OSC to UDP port 8000, in any of the forms the EAR Production Suite accepts (`/ypr`, `/quaternion`,
   `/rotation`, `/SceneRotator/quaternions` and others).
+- **Binaural render.** Headphones are rendered with the BEAR. Two more, experimental modes appear in the list only
+  when their filters exist on the machine, as `dodo.json` or `apap.json` (with its WAVE files) in a
+  `local/filters` folder; that folder is never part of this repository.
 - **Before and after.** Add the mix the file was made from (an mp3, a FLAC...) and a switch plays it in place
   of the render, at the same position and without a gap.
 - **Waveforms.** Two scrolling panels show the channels feeding the output (the file's own, or the original's
@@ -85,6 +88,17 @@ dotnet test tests/AdmBw64Player.Tests
 The gain calculations and the metadata reader are compared with values from the EBU's reference renderer
 (the `ear` Python package), stored with the tests. Tests that play through the real mpv binary, or that need the
 BEAR's data file, report as inconclusive until `scripts/build-mpv.sh` and `scripts/fetch-bear-data.sh` have been run.
+
+## Tools
+
+Two small programs check a render without anyone listening, and a third writes the filters of the Dodo and Apap
+modes into `local/filters` (plain JSON and 32-bit float WAVE) from the original files they come from:
+
+```sh
+dotnet run --project tools/RenderProbe -c Release -- mix.wav          # band energies, peak, clipped samples and speed per render
+dotnet run --project tools/UiProbe -c Release -- mix.wav pictures     # plays through every layout at volume 0, saves the window
+dotnet run --project tools/FilterExport -c Release                    # local/dodo/tables and local/apap to local/filters
+```
 
 ## How it works
 
