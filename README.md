@@ -6,7 +6,9 @@
 
 [Open it in the browser](https://oulianov.github.io/adm-bw64-player/) | [Get started](#get-started) | [Benchmark](#benchmark) | [Command line](#command-line)
 
-<img src="docs/player.jpg" alt="The player: sound sources as drops of blood around a listener's head, with a list of sources and a timeline" width="800">
+https://github.com/user-attachments/assets/36e1b787-23ac-4fbe-ad64-a9d69ffda9a7
+
+The demo with its binaural render: put on headphones.
 
 </div>
 
