@@ -1,0 +1,181 @@
+// Port of the C# player's ApapLayout.cs.
+namespace ear
+
+// Channel labels of Core Audio (CoreAudioBaseTypes.h)
+priv const APAP_LEFT: u64 = 1
+priv const APAP_RIGHT: u64 = 2
+priv const APAP_CENTER: u64 = 3
+priv const APAP_LFE: u64 = 4
+priv const APAP_LEFT_SURROUND: u64 = 5
+priv const APAP_RIGHT_SURROUND: u64 = 6
+priv const APAP_LEFT_HEIGHT: u64 = 13
+priv const APAP_RIGHT_HEIGHT: u64 = 15
+priv const APAP_LEFT_REAR: u64 = 33
+priv const APAP_RIGHT_REAR: u64 = 34
+priv const APAP_LEFT_TOP_REAR: u64 = 52
+priv const APAP_RIGHT_TOP_REAR: u64 = 54
+priv const APAP_BOTTOM: u64 = 59
+
+/// Where the unit takes each loudspeaker to be before a preset moves it: label, azimuth to the right and elevation, in
+/// degrees (measured: the directions that land exactly on a preset's virtual loudspeakers). The order matters where four of
+/// them lie in one plane: such a face is split from its first corner in this list to the corner across, which gives the
+/// split measured on the unit.
+priv const APAP_STANDARD: [(u64, f64, f64); 12] = [
+    (APAP_CENTER, 0.0, 0.0), (APAP_LEFT, -30.0, 0.0), (APAP_RIGHT, 30.0, 0.0), (APAP_LEFT_SURROUND, -110.0, 0.0),
+    (APAP_RIGHT_SURROUND, 110.0, 0.0), (APAP_LEFT_REAR, -150.0, 0.0), (APAP_RIGHT_REAR, 150.0, 0.0),
+    (APAP_RIGHT_HEIGHT, 45.0, 45.0), (APAP_LEFT_HEIGHT, -45.0, 45.0), (APAP_LEFT_TOP_REAR, -135.0, 45.0),
+    (APAP_RIGHT_TOP_REAR, 135.0, 45.0), (APAP_BOTTOM, 0.0, -90.0),
+]
+
+/// Where the unit takes the top side loudspeakers of a 7.1.2 bed to be, which presets do not move (measured).
+priv const APAP_TOP_SIDE: (f64, f64) = (90.0, 45.0)
+
+/// What a preset says about one loudspeaker of the bed.
+@derive(Copy)
+priv struct ApapPlace {
+    /// Unit vector towards the virtual loudspeaker
+    direction: Vec3
+    /// Linear gain
+    gain: f64
+    /// Added to the preset's direct-to-room ratio, in dB
+    direct_to_room: f64
+    /// In metres; 0 for what is at the head
+    distance: f64
+}
+
+/// The loudspeakers the unit thinks in. A preset moves each of them to a virtual loudspeaker of its own, and every sound
+/// that is not one of them is moved along: a direction between three standard loudspeakers goes to the same place between
+/// their three virtual ones, and takes its gain and direct-to-room adjustment from them the same way. Measured on the unit
+/// with one source on a 5 degree grid of directions under two presets.
+priv struct ApapLayout {
+    moved: Vec<ApapPlace>
+    /// Three loudspeakers per triangle, and the inverse of the matrix of their standard directions
+    triangles: Vec<[u64; 3]>
+    inverses: Vec<[f64; 9]>
+}
+
+pub fn ApapLayout.new(preset: Vec<(u64, ApapPlace)>) -> ApapLayout fails { Error } {
+    let positions: Vec<Vec3> = []
+    let moved: Vec<ApapPlace> = []
+    for (label, azimuth, elevation) in APAP_STANDARD {
+        let direction = to_the_right(azimuth, elevation)
+        positions.push(direction)
+        // A loudspeaker the preset does not mention stays where it is, at full level
+        moved.push(preset_place(preset, label) ?? ApapPlace { direction, gain: 1.0, direct_to_room: 0.0, distance: 1.0 })
+    }
+    let triangles: Vec<[u64; 3]> = []
+    for facet in convex_hull_facets(positions)? {
+        // The corners in order around the face, starting from the first of the list
+        let centre = ORIGIN
+        for corner in facet { centre = centre.add(positions[corner]) }
+        centre = centre.normalized()
+        let first = positions[facet[0]]
+        let along = first.sub(centre.scaled(first.dot(centre))).normalized()
+        let across = centre.cross(along)
+        let turns: Vec<(f64, u64)> = []
+        for corner in facet {
+            let angle = positions[corner].dot(across).atan2(positions[corner].dot(along))
+            turns.push((if angle < -1e-9 { angle + 2.0 * std.f64.PI } else { angle }, corner))
+        }
+        turns.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } }
+        for i in 1..turns.len() - 1 { triangles.push([turns[0].1, turns[i].1, turns[i + 1].1]) }
+    }
+    let inverses: Vec<[f64; 9]> = []
+    for t in triangles { inverses.push(inverse_of(positions[t[0]], positions[t[1]], positions[t[2]]) ?? [0.0; 9]) }
+    ApapLayout { moved, triangles, inverses }
+}
+
+priv fn preset_place(preset: Vec<(u64, ApapPlace)>, label: u64) -> Option<ApapPlace> {
+    for (own, place) in preset { if own == label { return .Some(place) } }
+    .None
+}
+
+/// What the unit applies to a sound at the listener's head when the preset does not say: the mean over its loudspeakers and
+/// one more at full level (measured under three presets: the mean is over 13, with 11 of the bed).
+pub fn ApapLayout.at_head(l: ApapLayout) -> ApapPlace {
+    let gain = 1.0
+    let direct_to_room = 0.0
+    for place in l.moved {
+        gain += place.gain
+        direct_to_room += place.direct_to_room
+    }
+    let count = (l.moved.len() + 1).to_f64()
+    ApapPlace { direction: ORIGIN, gain: gain / count, direct_to_room: direct_to_room / count, distance: 0.0 }
+}
+
+/// Where a direction, a unit vector, is rendered from, with the gain and the direct-to-room adjustment that apply there.
+pub fn ApapLayout.move_along(l: ApapLayout, direction: Vec3) -> ApapPlace {
+    let best: u64 = 0
+    let best_lowest = std.f64.NEG_INFINITY
+    let best_weights: [f64; 3] = [0.0; 3]
+    for t in 0..l.triangles.len() {
+        let weights = amounts(l.inverses[t], direction)
+        let lowest = weights[0].min(weights[1].min(weights[2]))
+        if lowest > best_lowest {
+            best_lowest = lowest
+            best = t
+            best_weights = weights
+        }
+    }
+    let sum = 0.0
+    for i in 0..3u64 {
+        best_weights[i] = best_weights[i].max(0.0)
+        sum += best_weights[i]
+    }
+    let target = ORIGIN
+    let gain = 0.0
+    let direct_to_room = 0.0
+    for i in 0..3u64 {
+        let place = l.moved[l.triangles[best][i]]
+        let weight = best_weights[i] / sum
+        target = target.add(place.direction.scaled(weight))
+        gain += place.gain * weight
+        direct_to_room += place.direct_to_room * weight
+    }
+    let norm = target.norm()
+    ApapPlace { direction: if norm > 1e-9 { target.divided(norm) } else { direction }, gain, direct_to_room, distance: 1.0 }
+}
+
+/// The channel label of a bed channel by its BS.2051 name, like "M+030"; 0 for a loudspeaker the presets have no virtual
+/// loudspeaker for.
+priv fn apap_label(name: str) -> u64 {
+    match name {
+        "M+030" => APAP_LEFT,
+        "M-030" => APAP_RIGHT,
+        "M+000" => APAP_CENTER,
+        // The side loudspeakers of a 7.1 bed and the surrounds of a 5.1 bed are the same two channels to the unit
+        "M+090" | "M+110" => APAP_LEFT_SURROUND,
+        "M-090" | "M-110" => APAP_RIGHT_SURROUND,
+        "M+135" => APAP_LEFT_REAR,
+        "M-135" => APAP_RIGHT_REAR,
+        "U+030" | "U+045" => APAP_LEFT_HEIGHT,
+        "U-030" | "U-045" => APAP_RIGHT_HEIGHT,
+        "U+110" | "U+135" => APAP_LEFT_TOP_REAR,
+        "U-110" | "U-135" => APAP_RIGHT_TOP_REAR,
+        _ => 0,
+    }
+}
+
+/// The unit vector for an azimuth to the right and an elevation, in degrees.
+priv fn to_the_right(azimuth: f64, elevation: f64) -> Vec3 {
+    let az = azimuth * std.f64.PI / 180.0
+    let el = elevation * std.f64.PI / 180.0
+    Vec3.of(az.sin() * el.cos(), az.cos() * el.cos(), el.sin())
+}
+
+/// The inverse of the matrix whose columns are three vectors, row by row: each row times a vector says how much of one of
+/// the three makes it up. None when the three lie in one plane through the origin.
+priv fn inverse_of(a: Vec3, b: Vec3, c: Vec3) -> Option<[f64; 9]> {
+    let bc = b.cross(c)
+    let ca = c.cross(a)
+    let ab = a.cross(b)
+    let d = a.dot(bc)
+    if d.abs() < 1e-12 { return .None }
+    .Some([bc.x / d, bc.y / d, bc.z / d, ca.x / d, ca.y / d, ca.z / d, ab.x / d, ab.y / d, ab.z / d])
+}
+
+/// How much of each of the three vectors of an inverse makes a direction up.
+@inline
+priv fn amounts(m: [f64; 9], d: Vec3) -> [f64; 3] {
+    [m[0] * d.x + m[1] * d.y + m[2] * d.z, m[3] * d.x + m[4] * d.y + m[5] * d.z, m[6] * d.x + m[7] * d.y + m[8] * d.z]
+}

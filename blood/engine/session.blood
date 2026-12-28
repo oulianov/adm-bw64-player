@@ -1,0 +1,347 @@
+// Plays any part of a file to any output, with what the listener changed: port of AdmRenderer.cs of the C# player, with
+// the live edits of source positions.
+namespace ear
+
+/// Samples rendered at a time. Metadata is applied once per block, with ramps in between.
+pub const RENDER_BLOCK: u64 = 1024
+
+/// Where the listener put a sound, and what else they changed about it.
+@derive(Copy, Eq, Show)
+pub struct Edit {
+    /// The place in the room (X to the right, Y to the front, Z up, from -1 to 1) it now has. With `keep_movement`, how
+    /// far it is from where the file puts it instead.
+    pub position: Option<Vec3> = .None
+    pub keep_movement: bool = false
+    /// Linear gain on top of the file's, for objects.
+    pub gain: f64 = 1.0
+    /// Width, height and depth in room units, from 0 to 1.
+    pub extent: Option<f64> = .None
+    pub diffuse: Option<f64> = .None
+}
+
+pub fn Edit.is_empty(e: Edit) -> bool { e.position is .None && e.extent is .None && e.diffuse is .None && e.gain == 1.0 }
+
+/// How many numbers stand for an edit when it is sent from one part of the player to another.
+pub const EDIT_NUMBERS: u64 = 8
+
+/// The edit as numbers: whether there is a position, its X, Y and Z, whether it keeps the movement, the gain, and the
+/// extent and diffuseness, which are below 0 when they are not changed.
+pub fn Edit.to_numbers(e: Edit) -> [f64; 8] {
+    let p = e.position ?? Vec3.of(0.0, 0.0, 0.0)
+    [if e.position.is_some() { 1.0 } else { 0.0 }, p.x, p.y, p.z, if e.keep_movement { 1.0 } else { 0.0 }, e.gain, e.extent ?? -1.0, e.diffuse ?? -1.0]
+}
+
+pub fn Edit.of_numbers(n: [f64]) -> Edit {
+    if n.len() < 8 { return Edit {} }
+    let e = Edit { keep_movement: n[4] != 0.0, gain: n[5] }
+    if n[0] != 0.0 { e.position = .Some(Vec3.of(n[1], n[2], n[3])) }
+    if n[6] >= 0.0 { e.extent = .Some(n[6]) }
+    if n[7] >= 0.0 { e.diffuse = .Some(n[7]) }
+    e
+}
+
+/// Whether an item has a place of its own that can be changed. The LFE has none, and neither has a channel of a sound
+/// field.
+pub fn Item.is_movable(item: Item) -> bool {
+    match item {
+        .Object { .. } => true,
+        .Bed { metadata, .. } => !metadata.is_lfe(),
+        .Hoa { .. } => false,
+    }
+}
+
+/// The item as edited. A bed channel that is moved becomes an object, as a bed channel cannot be anywhere else than at its
+/// loudspeaker.
+pub fn Edit.apply(e: Edit, item: Item) -> Item {
+    match item {
+        .Object { channel, blocks } => {
+            let edited: Vec<Block> = Vec.with_capacity(blocks.len())
+            for block in blocks { edited.push(Block { metadata: e.apply_to(block.metadata), start: block.start, duration: block.duration, interpolation: block.interpolation }) }
+            Item.Object { channel, blocks: edited }
+        },
+        .Bed { channel, metadata } => {
+            if e.position is .None || metadata.is_lfe() { return item.clone() }
+            Item.Object { channel, blocks: [Block { metadata: e.apply_to(metadata.position.as_object()) }] }
+        },
+        .Hoa { .. } => item.clone(),
+    }
+}
+
+/// The metadata of an object that is where a bed channel is.
+pub fn SpeakerPosition.as_object(p: SpeakerPosition) -> ObjectMetadata {
+    if p.cartesian { return ObjectMetadata { cartesian: true, cube: Vec3.of(p.a, p.b, p.c) } }
+    ObjectMetadata { polar: Polar { azimuth: p.a, elevation: p.b, distance: p.c } }
+}
+
+/// A block's metadata as edited, in the kind of coordinates it had.
+pub fn Edit.apply_to(e: Edit, m: ObjectMetadata) -> ObjectMetadata {
+    let edited = m
+    edited.gain *= e.gain
+    if e.diffuse is .Some(diffuse) { edited.diffuse = diffuse }
+    let place = if m.cartesian { m.cube } else { m.polar.to_cube() }
+    if e.position is .Some(p) {
+        place = if e.keep_movement { Vec3.of(limited(place.x + p.x), limited(place.y + p.y), limited(place.z + p.z)) } else { p }
+        if m.cartesian { edited.cube = place } else { edited.polar = place.cube_to_polar() }
+    }
+    if e.extent is .Some(size) {
+        let sized = ObjectMetadata { cartesian: true, cube: place, width: size, height: size, depth: size }
+        if !m.cartesian { sized = sized.to_polar() }
+        edited.width = sized.width
+        edited.height = sized.height
+        edited.depth = sized.depth
+    }
+    edited
+}
+
+priv fn limited(x: f64) -> f64 { x.clamp(-1.0, 1.0) }
+
+/// Playback of a file. The functions that read it need the `media.io.Source` it was opened with.
+pub struct Session {
+    pub file: AudioFile
+    pub scene: Scene
+    /// The scene's items as edited, which is what is heard.
+    pub items: Vec<Item>
+    pub edits: Vec<Edit>
+    pub output: Output
+    /// Which renderer makes the binaural output, when it is the output and there is what the mode needs.
+    pub mode: RenderMode
+    /// Why `output` or the renderer is not what was asked for, if it is not.
+    pub notice: str = ""
+    /// Channels of the file that are not played, and those that are the only ones played when there are any.
+    pub muted: Vec<bool>
+    pub solo: Vec<bool>
+    /// Where the listener's head is turned, which the binaural render follows.
+    pub head: Rotation = NO_ROTATION
+    /// The loudest sample of each of the file's channels in the last block that was read.
+    pub levels: Vec<f32>
+
+    /// The binaural renderers, each made when it is first asked for if there is data for it that fits the file: none or one
+    priv bear: Vec<BearRenderer> = []
+    priv dodo: Vec<DodoRenderer> = []
+    priv apap: Vec<ApapRenderer> = []
+    /// The mode of the binaural renderer that is used
+    priv rendering: RenderMode = RenderMode.Bear
+    priv speakers: Vec<LoudspeakerRenderer> = []
+    priv routing: Vec<u64> = []
+    priv input: Channels
+    priv rendered: Channels
+    /// Samples of `rendered` not handed out yet
+    priv pending: u64 = 0
+    /// Sample the next one handed out belongs to, and sample of the file the renderer is given next. The renderer is
+    /// ahead by its own delay, so what it puts out lines up with the file.
+    priv position: u64 = 0
+    priv read_position: u64 = 0
+    /// Samples to drop from the renderer's output, the rest of its delay after starting from a new position
+    priv discard: u64 = 0
+    /// The renderer has to start over from `position`: after a seek, or a change it has not rendered with
+    priv restart: bool = true
+}
+
+/// What the renderers need besides the file, as the contents of the files that come with the player.
+pub struct EngineData {
+    /// BS.2094 common definitions (2094_common_definitions.xml).
+    pub common_definitions: Vec<u8>
+    /// The loudspeaker design ambisonics are decoded over (Design_5200_100_random.dat).
+    pub design: Vec<u8>
+    /// The BEAR's data file (default_small.tf), or nothing, which leaves out that render mode.
+    pub bear: Vec<u8>
+    /// The filters of the Dodo and Apap render modes, or nothing, which leaves out those modes.
+    pub filters: Vec<FilterFile> = []
+}
+
+/// Open the file in the ambient source.
+pub fn Session.open(data: EngineData, output: Output, mode: RenderMode) -> Session needs { media.io.Source } fails { AdmError } {
+    let (file, scene) = AudioFile.open(data.common_definitions, RENDER_BLOCK)?
+    let channels = file.channels
+    let s = Session {
+        items: scene.items.clone(), edits: Vec.filled(scene.items.len(), Edit {}), output: output.clone(), mode
+        muted: Vec.filled(channels, false), solo: Vec.filled(channels, false), levels: Vec.filled(channels, 0.0)
+        input: Channels.new(channels, RENDER_BLOCK), rendered: Channels.new(2, RENDER_BLOCK), file, scene
+    }
+    s.set_output(data, output, mode)?
+    s
+}
+
+priv fn unrenderable(e: Error) -> AdmError {
+    match e {
+        .Unpannable => AdmError.Invalid { message: "A sound of the file is somewhere no loudspeaker can put it." },
+        .UnsupportedLayout => AdmError.Unsupported { message: "This loudspeaker layout cannot be rendered to." },
+        .UnsupportedMetadata => AdmError.Unsupported { message: "The file has metadata that cannot be rendered." },
+        .SampleRate => AdmError.Unsupported { message: "The sample rate of the file is not the one of the binaural data." },
+        .BadData => AdmError.Invalid { message: "The data of the renderer is damaged." },
+    }
+}
+
+/// Switch the output, and the renderer that makes it when it is binaural. Samples read from now on are rendered to it.
+/// Without what the mode needs, the BEAR takes its place, and without that, stereo.
+pub fn Session.set_output(mut s: Session, data: EngineData, output: Output, mode: RenderMode) fails { AdmError } {
+    let to = output.clone()
+    s.mode = mode
+    s.notice = ""
+    if to.binaural && !s.prepare_binaural(data)? { to = OUTPUTS[1].clone() }
+    if to.binaural {
+        s.speakers = []
+        s.routing = [0, 1]
+        s.rendered = Channels.new(2, RENDER_BLOCK)
+    } else {
+        let layout = to.ear_layout()
+        s.routing = to.routing(layout)
+        s.rendered = Channels.new(layout.len(), RENDER_BLOCK)
+        s.speakers = [LoudspeakerRenderer.new(layout, s.items, data.design, RENDER_BLOCK, s.file.sample_rate) catch { e => fail unrenderable(e) }]
+    }
+    s.output = to
+    s.start_over()
+}
+
+/// Have the renderer of the mode ready, or else the BEAR. False when there is neither.
+pub fn Session.prepare_binaural(mut s: Session, data: EngineData) -> bool fails { AdmError } {
+    let rate = s.file.sample_rate
+    s.rendering = s.mode
+    match s.mode {
+        .Bear => {},
+        .Dodo => {
+            if s.dodo.is_empty() && data.has(.Dodo) {
+                let tuning = DodoData.load(data.filters) catch { _ => fail AdmError.Invalid { message: "The filters of the Dodo render mode are damaged." } }
+                if tuning.sample_rate == rate {
+                    s.dodo.push(DodoRenderer.new(tuning, s.items, dodo_modes(s.file, s.scene), RENDER_BLOCK, rate) catch { e => fail unrenderable(e) })
+                } else {
+                    s.notice = "The Dodo render mode needs a ${tuning.sample_rate} Hz file."
+                }
+            } else if s.dodo.is_empty() {
+                s.notice = "The Dodo render mode needs its filters."
+            }
+            if !s.dodo.is_empty() { return true }
+        },
+        .Apap => {
+            if s.apap.is_empty() && data.has(.Apap) {
+                let tuning = ApapData.load(data.filters) catch { _ => fail AdmError.Invalid { message: "The filters of the Apap render mode are damaged." } }
+                if tuning.sample_rate == rate {
+                    s.apap.push(ApapRenderer.new(tuning, s.items, RENDER_BLOCK, rate) catch { e => fail unrenderable(e) })
+                } else {
+                    s.notice = "The Apap render mode needs a ${tuning.sample_rate} Hz file."
+                }
+            } else if s.apap.is_empty() {
+                s.notice = "The Apap render mode needs its filters."
+            }
+            if !s.apap.is_empty() { return true }
+        },
+    }
+    s.rendering = .Bear
+    if s.bear.is_empty() && data.has(.Bear) {
+        let tuning = BearData.load(data.bear) catch { _ => fail AdmError.Invalid { message: "The BEAR data file is damaged." } }
+        if tuning.sample_rate != rate {
+            s.notice = "Binaural needs a ${tuning.sample_rate} Hz file."
+            return false
+        }
+        s.bear.push(BearRenderer.new(tuning, s.items, RENDER_BLOCK, rate) catch { e => fail unrenderable(e) })
+    } else if s.bear.is_empty() {
+        s.notice = "Binaural needs the BEAR data file."
+        return false
+    }
+    if s.notice != "" { s.notice = "${s.notice} Using the BEAR." }
+    true
+}
+
+/// Channels of the output.
+pub fn Session.channels(s: Session) -> u64 { s.routing.len() }
+
+/// Change what the listener did to an item. It is heard from the next block on, without a break.
+pub fn Session.edit(mut s: Session, item: u64, edit: Edit) {
+    s.edits[item] = edit
+    s.items[item] = edit.apply(s.scene.items[item])
+    for r in mut s.bear { r.changed(s.items, item) }
+    for r in mut s.dodo { r.changed(s.items, item) }
+    for r in mut s.apap { r.changed(s.items, item) }
+    for r in mut s.speakers { r.changed(s.items, item) }
+}
+
+/// Forget what was rendered beyond the samples already handed out, after a change it does not reflect.
+pub fn Session.start_over(mut s: Session) {
+    s.pending = 0
+    s.restart = true
+}
+
+pub fn Session.seek(mut s: Session, sample: u64) {
+    s.position = std.num.min(sample, s.file.length)
+    s.start_over()
+}
+
+/// The sample the next one read belongs to.
+pub fn Session.position(s: Session) -> u64 { s.position }
+
+/// A channel of the file is played when it is not muted and, if any channel is soloed, is one of those.
+pub fn Session.plays(s: Session, channel: u64) -> bool {
+    let soloing = false
+    for x in s.solo { soloing = soloing || x }
+    !s.muted[channel] && (!soloing || s.solo[channel])
+}
+
+/// Render the next samples, with the channels of the output interleaved. Answers how many there were before the end of
+/// the file; the rest of `target` is silent.
+pub fn Session.read(mut s: Session, mut target: [f32]) -> u64 needs { media.io.Source } fails { AdmError } {
+    let outputs = s.routing.len()
+    let frames = target.len() / outputs
+    std.slice.fill(mut target, 0.0)
+    let written: u64 = 0
+    while written < frames && s.position < s.file.length {
+        if s.pending == 0 { s.render_block()? }
+        let take = std.num.min(std.num.min(frames - written, s.pending), s.file.length - s.position)
+        let first = RENDER_BLOCK - s.pending
+        for o in 0..outputs {
+            let source = s.rendered.of(s.routing[o])
+            for i in 0..take { target[(written + i) * outputs + o] = source[first + i] }
+        }
+        s.pending -= take
+        s.position += take
+        written += take
+    }
+    written
+}
+
+/// The delay of the renderer that is used, in samples.
+pub fn Session.latency(s: Session) -> u64 {
+    if !s.output.binaural { return s.speakers[0].latency }
+    match s.rendering {
+        .Bear => s.bear[0].latency,
+        .Dodo => s.dodo[0].latency,
+        .Apap => s.apap[0].latency,
+    }
+}
+
+/// Render the next block of the file that is not all delay.
+pub fn Session.render_block(mut s: Session) needs { media.io.Source } fails { AdmError } {
+    let binaural = s.output.binaural
+    if s.restart {
+        for r in mut s.bear { r.reset() }
+        for r in mut s.dodo { r.reset() }
+        for r in mut s.apap { r.reset() }
+        for r in mut s.speakers { r.reset() }
+        s.read_position = s.position
+        s.file.seek(s.position)?
+        s.discard = s.latency()
+        s.restart = false
+    }
+    while s.pending == 0 {
+        // Past the end, only the renderer's tail is left to play
+        let _ = s.file.read(mut s.input)?
+        for c in 0..s.file.channels {
+            let peak: f32 = 0.0
+            for x in s.input.of(c) { peak = peak.max(x.abs()) }
+            s.levels[c] = peak
+            s.input.active[c] = s.plays(c)
+        }
+        if binaural {
+            match s.rendering {
+                .Bear => s.bear[0].process(s.items, s.input, s.read_position, s.head, mut s.rendered) catch { e => fail unrenderable(e) },
+                .Dodo => s.dodo[0].process(s.items, s.input, s.read_position, s.head, mut s.rendered),
+                .Apap => s.apap[0].process(s.items, s.input, s.read_position, s.head, mut s.rendered),
+            }
+        } else {
+            s.speakers[0].process(s.items, s.input, s.read_position, mut s.rendered) catch { e => fail unrenderable(e) }
+        }
+        s.read_position += RENDER_BLOCK
+        let late = std.num.min(s.discard, RENDER_BLOCK)
+        s.pending = RENDER_BLOCK - late
+        s.discard -= late
+    }
+}

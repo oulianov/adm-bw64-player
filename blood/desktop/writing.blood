@@ -1,0 +1,61 @@
+// The thread that writes files, so that the player can go on meanwhile.
+namespace desktop
+
+pub struct Job {
+    pub choice: Choice
+    pub path: str
+    pub edits: Vec<(u64, ear.Edit)>
+    pub format: u64
+    pub output: u64
+    pub mode: ear.RenderMode = ear.RenderMode.Bear
+}
+
+pub fn write_loop(data: ear.EngineData, jobs: std.sync.Channel<Job>, progress: std.sync.Shared<std.sync.Mutex<player.Writing>>, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Fs } {
+    loop {
+        let job = jobs.recv() catch { _ => return }
+        std.sync.Shared.with(stop) { s => s.store(false, .Release) }
+        let result = write(data, job, progress, stop)
+        // A file that is not complete is of no use
+        if !(result is .Done { .. }) { std.sys.Fs.remove(job.path) catch { _ => {} } }
+        std.sync.Shared.with_mutex(progress) { mut p => p = result.clone() }
+    }
+}
+
+priv fn write(data: ear.EngineData, job: Job, progress: std.sync.Shared<std.sync.Mutex<player.Writing>>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> player.Writing needs { std.sys.Fs } {
+    try {
+        match job.choice {
+            .Demo => {
+                let song = demo.Song.new(data.common_definitions)?
+                provide { media.io.Source = demo.Source.Song(song, 0), media.io.Sink = media.io.fs.Sink.File(job.path, .None) } { export(data, job, progress, stop)? }
+            },
+            .File { path } => provide { media.io.Source = media.io.fs.Source.File(path), media.io.Sink = media.io.fs.Sink.File(job.path, .None) } { export(data, job, progress, stop)? },
+        }
+    } catch {
+        ear.AdmError.Invalid { message } | ear.AdmError.Unsupported { message } => player.Writing.Failed { message },
+        _ => player.Writing.Failed { message: "${name_of(job.path)} could not be written." },
+    }
+}
+
+priv fn export(data: ear.EngineData, job: Job, progress: std.sync.Shared<std.sync.Mutex<player.Writing>>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> player.Writing needs { media.io.Source, media.io.Sink } fails { ear.AdmError } {
+    let session = ear.Session.open(data, ear.OUTPUTS[job.output], job.mode)?
+    for (item, edit) in job.edits { session.edit(item, edit) }
+    let format = match job.format {
+        0 => ear.ExportFormat.Adm,
+        1 => ear.ExportFormat.Wave24,
+        2 => ear.ExportFormat.WaveFloat,
+        _ => ear.ExportFormat.Flac,
+    }
+    let export = ear.Export.start(session, format)?
+    while export.step()? {
+        let stopped = std.sync.Shared.with(stop) { s => s.load(.Acquire) }
+        if stopped { return player.Writing.No }
+        let done = export.progress()
+        std.sync.Shared.with_mutex(progress) { mut p => p = player.Writing.Busy { done } }
+    }
+    let message = "Written"
+    if export.loudness() is .Some(x) { message = "$message, ${std.text.fmt_f64_fixed(x, 1)} LUFS" }
+    if export.true_peak() is .Some(x) { message = "$message, ${std.text.fmt_f64_fixed(x, 1)} dBTP" }
+    message = "$message."
+    if export.clipped > 0 { message = "$message ${export.clipped} samples were too loud and are clipped." }
+    player.Writing.Done { message }
+}

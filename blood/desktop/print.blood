@@ -1,0 +1,660 @@
+// Prints the room into an image for the window, with the light that web/room.js gives it on the page: the drops become one
+// liquid surface, the pool below carries their waves, the listener is a dummy head, and all of it is rows of small
+// squares whose size is the light. Works on all cores, as Blood's window has no shaders of its own to lend.
+namespace desktop
+
+/// A drop alone has its edge where its mass is the cube of this.
+priv const EDGE: f32 = 0.585
+/// The ground, from 0 to 255.
+priv const DARK: f32 = 10.0
+priv const LEVELS: u64 = 6
+
+@derive(Copy, Eq)
+priv struct V { x: f32, y: f32, z: f32 }
+
+priv fn v3(x: f32, y: f32, z: f32) -> V { V { x, y, z } }
+priv fn from(p: ear.Vec3) -> V { V { x: p.x.to_f32(), y: p.y.to_f32(), z: p.z.to_f32() } }
+@inline priv fn V.dot(a: V, b: V) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline priv fn V.add(a: V, b: V) -> V { V { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline priv fn V.sub(a: V, b: V) -> V { V { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline priv fn V.by(a: V, k: f32) -> V { V { x: a.x * k, y: a.y * k, z: a.z * k } }
+priv fn V.unit(a: V) -> V { a.by(1.0f32 / std.f32.sqrt(a.dot(a) + 1e-12)) }
+@inline priv fn mixed(a: V, b: V, k: f32) -> V { a.add(b.sub(a).by(k)) }
+@inline priv fn mix1(a: f32, b: f32, k: f32) -> f32 { a + (b - a) * k }
+@inline priv fn part(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
+@inline priv fn rise(a: f32, b: f32, x: f32) -> f32 {
+    let t = part((x - a) / (b - a))
+    t * t * (3.0f32 - 2.0 * t)
+}
+@inline priv fn fract(x: f32) -> f32 { x - std.f32.floor(x) }
+
+const WINE: V = V { x: 0.2392, y: 0.0235, z: 0.0627 }
+const CRIMSON: V = V { x: 0.8627, y: 0.1216, z: 0.2275 }
+const BONE: V = V { x: 0.97, y: 0.951, z: 0.912 }
+
+/// A cube root that is right to a thousandth.
+@inline @overflow(wrap) priv fn root3(x: f32) -> f32 {
+    if x <= 1e-9 { return 0.0 }
+    let y = std.f32.from_bits(std.f32.to_bits(x) / 3 + 709921077)
+    let y = (2.0f32 * y + x / (y * y)) * 0.33333334
+    (2.0f32 * y + x / (y * y)) * 0.33333334
+}
+
+priv fn hash(x: f32, y: f32) -> f32 {
+    let a = fract(x * 0.1031)
+    let b = fract(y * 0.1030)
+    let c = fract(x * 0.0973)
+    let k = a * (b + 33.33) + b * (c + 33.33) + c * (a + 33.33)
+    fract((a + b + 2.0 * k) * (c + k))
+}
+
+priv fn noise(p: V) -> f32 {
+    let ix = std.f32.floor(p.x)
+    let iy = std.f32.floor(p.y)
+    let iz = std.f32.floor(p.z) * 37.0
+    let u = p.x - ix
+    let w = p.y - iy
+    let t = fract(p.z)
+    let sum = 0.0f32
+    for k in 0..8u64 {
+        let i = (k & 1).to_f32()
+        let j = ((k >> 1) & 1).to_f32()
+        let l = (k >> 2).to_f32()
+        let weight = rise(0.0, 1.0, if i > 0.5 { u } else { 1.0f32 - u }) * rise(0.0, 1.0, if j > 0.5 { w } else { 1.0f32 - w }) * rise(0.0, 1.0, if l > 0.5 { t } else { 1.0f32 - t })
+        sum += weight * hash(ix + i + iz + l * 37.0, iy + j + iz + l * 37.0)
+    }
+    sum
+}
+
+/// Where the camera is and how it sees, in cells.
+@derive(Copy, Eq)
+priv struct Lens { eye: V, right: V, up: V, forward: V, x: f32, y: f32, focal: f32, away: f32, turned: f32 }
+
+/// A drop in the picture.
+@derive(Copy, Eq)
+priv struct Dot { x: f32, y: f32, ax: f32, ay: f32, long: f32, thin: f32, reach: f32, mass: f32, depth: f32, heat: f32 }
+
+@derive(Copy, Eq)
+priv enum Dry { Head, Ball, Speaker, Mark, Drip }
+
+@derive(Copy, Eq)
+priv struct Bone { kind: Dry, x: f32, y: f32, radius: f32, depth: f32, level: f32, own: f32, foot_x: f32, foot_y: f32 }
+
+/// A number for each cell of a grid.
+priv struct Plane { wide: u64, tall: u64, values: Vec<f32> }
+
+/// The drops in the picture: mass, reach, depth and heat of each cell; the mass alone on grids that are halved again and
+/// again, of which the first, second and fourth end up with its cube roots; and what of it spreads wide around.
+priv struct Sea { cells: Vec<f32> = [], planes: Vec<Plane> = [], haze: Vec<f32> = [] }
+
+/// How the pool leans, and how far its cells are from the shore.
+priv struct Basin { lean_x: Vec<f32> = [], lean_y: Vec<f32> = [], shore: Vec<f32> = [] }
+
+/// The light on the listener's head, which is kept until the view has turned enough to tell.
+priv struct Bust { side: u64 = 0, light: Vec<f32> = [], seen: V = V { x: 0.0, y: 0.0, z: 0.0 }, turned: f32 = 0.0, x: f32 = 0.0, y: f32 = 0.0, radius: f32 = 0.0 }
+
+pub struct Print {
+    /// Its size in pixels, and four bytes for each: red, green, blue and 255.
+    pub wide: u64 = 0
+    pub tall: u64 = 0
+    pub pixels: Vec<u8> = []
+    grain: u64 = 4
+    across: u64 = 0
+    down: u64 = 0
+    /// The drops, and their reflection.
+    liquid: Sea = Sea {}
+    mirror: Sea = Sea {}
+    basin: Basin = Basin {}
+    bust: Bust = Bust {}
+    dark: Vec<u8> = []
+    /// What it shows.
+    lens: Option<Lens> = .None
+    near: Vec<Dot> = []
+    below: Vec<Dot> = []
+    bones: Vec<Bone> = []
+    moves: u64 = 0
+}
+
+/// What a row of the print is made from.
+@derive(Copy)
+priv struct Look { lens: Lens, across: u64, down: u64, grain: u64, wide: u64 }
+
+/// Draw what a model shows in a window of some points, with so many pixels each. False where it is drawn already.
+pub fn Print.draw(mut p: Print, m: player.Model, width: f64, height: f64, scale: f64) -> bool needs { std.tasks.Tasks } {
+    p.resize((width * scale).round().to_u64(), (height * scale).round().to_u64(), if scale > 1.6 { 5 } else { 3 })
+    if p.wide == 0 || p.tall == 0 { return false }
+    let cell = p.grain.to_f64() / scale
+    let c = m.camera
+    let right = c.right()
+    let forward = c.forward()
+    let lens = Lens {
+        eye: from(c.eye()), right: from(right), up: from(right.cross(forward)), forward: from(forward), x: (c.x / cell).to_f32(), y: (c.y / cell).to_f32()
+        focal: (c.focal / cell).to_f32(), away: c.distance.to_f32(), turned: (m.head * 0.017453292519943295).to_f32()
+    }
+    let look = Look { lens, across: p.across, down: p.down, grain: p.grain, wide: p.wide }
+    let near: Vec<Dot> = []
+    let below: Vec<Dot> = []
+    let bones: Vec<Bone> = []
+    gather(m, lens, mut near, mut below, mut bones)
+    if p.moves == m.fluid.moves && p.lens == .Some(lens) && p.bones == bones && p.near == near && p.below == below { return false }
+    p.moves = m.fluid.moves
+    p.lens = .Some(lens)
+
+    let across = p.across
+    let band = across * 4 * 16
+    std.tasks.par_for_chunks_mut(mut p.liquid.cells, band) { i, mut rows => splat(mut rows, i * 16, across, near) }
+    std.tasks.par_for_chunks_mut(mut p.mirror.cells, band) { i, mut rows => splat(mut rows, i * 16, across, below) }
+    p.liquid.halve()
+    p.mirror.halve()
+    p.basin.lean(m.fluid.pool)
+    p.bust.look_at(bones[0], lens)
+    let row = p.wide * 4 * p.grain
+    let pixels = std.mem.replace<Vec<u8>>(mut p.pixels, [])
+    std.tasks.par_for_chunks_mut(mut pixels, row) { j, mut out => print_row(look, j, p.liquid, p.mirror, p.basin, p.bust, bones, p.dark, mut out) }
+    p.pixels = move pixels
+    p.near = move near
+    p.below = move below
+    p.bones = move bones
+    true
+}
+
+priv fn Print.resize(mut p: Print, wide: u64, tall: u64, grain: u64) {
+    if p.wide == wide && p.tall == tall && p.grain == grain { return }
+    p.bones = []
+    p.wide = wide
+    p.tall = tall
+    p.grain = grain
+    p.across = (wide + grain - 1) / grain + 1
+    p.down = (tall + grain - 1) / grain
+    p.pixels = Vec.filled(wide * tall * 4, 0u8)
+    p.liquid = Sea.new(p.across, p.down)
+    p.mirror = Sea.new(p.across, p.down)
+    p.dark = []
+    for _ in 0..wide { for x in [DARK.to_u8(), DARK.to_u8(), DARK.to_u8(), 255u8] { p.dark.push(x) } }
+}
+
+priv fn Sea.new(across: u64, down: u64) -> Sea {
+    let s = Sea { cells: Vec.filled(across * down * 4, 0.0f32) }
+    let wide = across
+    let tall = down
+    for _ in 0..=LEVELS {
+        s.planes.push(Plane { wide, tall, values: Vec.filled(wide * tall, 0.0f32) })
+        wide = (wide + 1) / 2
+        tall = (tall + 1) / 2
+    }
+    s.haze = Vec.filled(s.planes[5].values.len(), 0.0f32)
+    s
+}
+
+priv fn Basin.lean(mut b: Basin, pool: [f32]) {
+    let side = player.POOL
+    let cell = 2.0f32 * player.POOL_HALF / side.to_f32()
+    if b.shore.is_empty() {
+        b.shore = Vec.filled(side * side, -1.0f32)
+        b.lean_x = Vec.filled(side * side, 0.0f32)
+        b.lean_y = Vec.filled(side * side, 0.0f32)
+        for j in 0..side { for i in 0..side { b.shore[j * side + i] = shore_of((i.to_f32() + 0.5) * cell - player.POOL_HALF, (j.to_f32() + 0.5) * cell - player.POOL_HALF) } }
+    }
+    if pool.is_empty() { return }
+    for j in 1..(side - 1) {
+        for i in 1..(side - 1) {
+            let at = j * side + i
+            b.lean_x[at] = (pool[at + 1] - pool[at - 1]) * 9.0
+            b.lean_y[at] = (pool[at + side] - pool[at - side]) * 9.0
+        }
+    }
+}
+
+priv fn Bust.look_at(mut b: Bust, bone: Bone, l: Lens) needs { std.tasks.Tasks } {
+    let moved = l.forward.sub(b.seen)
+    let same = b.x == bone.x && b.y == bone.y && b.radius == bone.radius && std.f32.abs(l.turned - b.turned) < 0.008
+    if same && moved.dot(moved) < 0.008 * 0.008 { return }
+    b.seen = l.forward
+    b.turned = l.turned
+    b.x = bone.x
+    b.y = bone.y
+    b.radius = bone.radius
+    b.side = (bone.radius * 2.0).ceil().to_u64() + 2
+    b.light = Vec.filled(b.side * b.side, -1.0f32)
+    let side = b.side
+    let left = std.f32.floor(bone.x - bone.radius)
+    let top = std.f32.floor(bone.y - bone.radius)
+    std.tasks.par_for_chunks_mut(mut b.light, side) { j, mut row =>
+        for i in 0..row.len() { row[i] = head_light(l, (left + i.to_f32() + 0.5 - bone.x) / bone.radius, (bone.y - top - j.to_f32() - 0.5) / bone.radius) }
+    }
+}
+
+priv fn Bust.at(b: Bust, x: f32, y: f32) -> f32 {
+    let i = x - std.f32.floor(b.x - b.radius)
+    let j = y - std.f32.floor(b.y - b.radius)
+    if i < 0.0 || j < 0.0 || i >= b.side.to_f32() || j >= b.side.to_f32() { return -1.0 }
+    b.light[j.to_u64() * b.side + i.to_u64()]
+}
+
+/// Sort what the model shows into what is wet and what is dry.
+priv fn gather(m: player.Model, l: Lens, mut near: Vec<Dot>, mut below: Vec<Dot>, mut bones: Vec<Bone>) {
+    for d in m.fluid.drops {
+        let at = v3(d.x, d.y, d.z)
+        let speed = v3(d.vx, d.vy, d.vz)
+        near.push(dot_of(l, at, speed, d.size, d.heat))
+        below.push(dot_of(l, v3(d.x, d.y, 2.0f32 * player.POOL_AT - d.z), v3(d.vx, d.vy, 0.0f32 - d.vz), d.size, d.heat))
+    }
+    bones.push(bone_of(l, Dry.Head, v3(0.0, 0.0, 0.0), 0.30, 0.0, 0.0))
+    let shown = 0.0f32
+    for i in 0..m.items.len() {
+        let now = m.now[i]
+        let .Some(place) = now.place else { continue }
+        let at = from(place)
+        let level = now.level.to_f32()
+        if m.is_fixed(i) {
+            bones.push(bone_of(l, Dry.Ball, at, 0.055f32 + 0.035 * level, level, shown))
+        } else {
+            let size = 0.075f32 + 0.05 * level + 0.05 * now.size.max(now.diffuse * 0.4).to_f32()
+            near.push(dot_of(l, at, v3(0.0, 0.0, 0.0), size, level))
+            below.push(dot_of(l, v3(at.x, at.y, 2.0f32 * player.POOL_AT - at.z), v3(0.0, 0.0, 0.0), size, level))
+        }
+        shown += 1.0
+        let chosen = m.selected == .Some(i)
+        if !chosen && m.hovered != .Some(i) { continue }
+        bones.push(bone_of(l, Dry.Mark, at, 0.30f32 + 0.05 * level, if chosen { 1.0 } else { 0.6 }, 0.0))
+        let foot = bone_of(l, Dry.Drip, v3(at.x, at.y, player.POOL_AT), 0.0, 0.0, 0.0)
+        bones.push(Bone { foot_x: foot.x, foot_y: foot.y, ..bone_of(l, Dry.Drip, at, 0.0, 0.0, 0.0) })
+    }
+    for place in m.speaker_places() { bones.push(bone_of(l, Dry.Speaker, from(place), 0.05, 0.0, 0.0)) }
+}
+
+priv fn bone_of(l: Lens, kind: Dry, at: V, size: f32, level: f32, own: f32) -> Bone {
+    let v = at.sub(l.eye)
+    let depth = std.f32.max(v.dot(l.forward), 0.05)
+    let scale = l.focal / depth
+    Bone { kind, x: l.x + v.dot(l.right) * scale, y: l.y - v.dot(l.up) * scale, radius: size * scale, depth, level, own, foot_x: 0.0, foot_y: 0.0 }
+}
+
+/// Fast drops are drawn long.
+priv fn dot_of(l: Lens, at: V, speed: V, size: f32, heat: f32) -> Dot {
+    let v = at.sub(l.eye)
+    let depth = v.dot(l.forward)
+    if size <= 0.0 || depth < 0.2 { return Dot { x: 0.0, y: 0.0, ax: 1.0, ay: 0.0, long: 0.0, thin: 0.0, reach: 0.0, mass: 0.0, depth: 1.0, heat: 0.0 } }
+    let scale = l.focal / depth
+    let fx = speed.dot(l.right)
+    let fy = 0.0f32 - speed.dot(l.up)
+    let fast = std.f32.sqrt(fx * fx + fy * fy)
+    let stretch = 1.0f32 + std.f32.min(fast * 0.32, 1.7)
+    let radius = size * scale
+    let shown = std.f32.max(radius, 0.75)
+    let reach = shown / std.f32.sqrt(1.0f32 - EDGE)
+    Dot {
+        x: l.x + v.dot(l.right) * scale, y: l.y - v.dot(l.up) * scale, ax: if fast > 1e-3 { fx / fast } else { 1.0 }, ay: if fast > 1e-3 { fy / fast } else { 0.0 }
+        long: reach * stretch, thin: reach / std.f32.sqrt(stretch), reach, mass: std.f32.min(radius / shown, 1.0), depth, heat
+    }
+}
+
+/// Add the drops to some rows of cells.
+priv fn splat(mut rows: [f32], first: u64, across: u64, dots: [Dot]) {
+    std.slice.fill(mut rows, 0.0f32)
+    let count = rows.len() / 4 / across
+    for d in dots {
+        if d.mass <= 0.0 { continue }
+        let half = std.f32.max(d.long, d.thin)
+        let top = std.f32.max(d.y - half - 0.5, first.to_f32())
+        let bottom = std.f32.min(d.y + half - 0.5, (first + count).to_f32() - 1.0)
+        let left = std.f32.max(d.x - half - 0.5, 0.0)
+        let end = std.f32.min(d.x + half - 0.5, across.to_f32() - 1.0)
+        if bottom < top || end < left { continue }
+        let carried = std.simd.f32x4.from_array([d.mass, d.mass * d.reach, d.mass * d.depth, d.mass * d.heat])
+        for y in top.ceil().to_u64()..=bottom.to_u64() {
+            let dy = y.to_f32() + 0.5 - d.y
+            for x in left.ceil().to_u64()..=end.to_u64() {
+                let dx = x.to_f32() + 0.5 - d.x
+                let a = (dx * d.ax + dy * d.ay) / d.long
+                let b = (dy * d.ax - dx * d.ay) / d.thin
+                let q = 1.0f32 - a * a - b * b
+                if q > 0.0 {
+                    let at = ((y - first) * across + x) * 4
+                    std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(rows, at) + carried * std.simd.f32x4.splat(q * q * q), mut rows, at)
+                }
+            }
+        }
+    }
+}
+
+priv fn Sea.halve(mut s: Sea) {
+    for i in 0..s.planes[0].values.len() { s.planes[0].values[i] = s.cells[i * 4] }
+    for level in 1..=LEVELS {
+        let wide = s.planes[level].wide
+        let from_wide = s.planes[level - 1].wide
+        let from_tall = s.planes[level - 1].tall
+        for y in 0..s.planes[level].tall {
+            let y1 = std.num.min(y * 2 + 1, from_tall - 1)
+            for x in 0..wide {
+                let x1 = std.num.min(x * 2 + 1, from_wide - 1)
+                let a = s.planes[level - 1].values[y * 2 * from_wide + x * 2] + s.planes[level - 1].values[y * 2 * from_wide + x1]
+                let b = s.planes[level - 1].values[y1 * from_wide + x * 2] + s.planes[level - 1].values[y1 * from_wide + x1]
+                s.planes[level].values[y * wide + x] = (a + b) * 0.25
+            }
+        }
+    }
+    let wide = s.planes[5].wide
+    for y in 0..s.planes[5].tall { for x in 0..wide { s.haze[y * wide + x] = s.planes[5].values[y * wide + x] + s.planes[6].at((x.to_f32() + 0.5) * 0.5, (y.to_f32() + 0.5) * 0.5) } }
+    for level in [0u64, 1, 3] {
+        for i in 0..s.planes[level].values.len() {
+            let mass = s.planes[level].values[i]
+            if mass > 0.0 { s.planes[level].values[i] = root3(mass) }
+        }
+    }
+}
+
+/// The mass at a place given in cells, on a halved grid, between its values.
+priv fn Plane.at(p: Plane, x: f32, y: f32) -> f32 { between(p.values, p.wide, p.tall, x, y) }
+
+@inline priv fn between(values: [f32], wide: u64, tall: u64, x: f32, y: f32) -> f32 {
+    let u = std.f32.clamp(x - 0.5, 0.0, (wide - 1).to_f32())
+    let w = std.f32.clamp(y - 0.5, 0.0, (tall - 1).to_f32())
+    let i = u.to_u64()
+    let j = w.to_u64()
+    let fx = u - i.to_f32()
+    let fy = w - j.to_f32()
+    let k = j * wide + i
+    let i1 = if i + 1 < wide { 1u64 } else { 0 }
+    let j1 = if j + 1 < tall { wide } else { 0 }
+    mix1(mix1(values[k], values[k + i1], fx), mix1(values[k + j1], values[k + j1 + i1], fx), fy)
+}
+
+/// How the surface leans on one of the grids, over two of its cells.
+priv fn Sea.slope(s: Sea, level: u64, x: f32, y: f32) -> (f32, f32) {
+    let k = 1.0f32 / (1u64 << level).to_f32()
+    let u = x * k
+    let w = y * k
+    let far: f32 = if level == 1 { 1.3 } else { 1.0 }
+    ((s.planes[level].at(u + far, w) - s.planes[level].at(u - far, w)) * 0.5, (s.planes[level].at(u, w + far) - s.planes[level].at(u, w - far)) * 0.5)
+}
+
+/// How much of the drops is spread around a place.
+priv fn Sea.haze_at(s: Sea, x: f32, y: f32) -> f32 { between(s.haze, s.planes[5].wide, s.planes[5].tall, x * 0.03125, y * 0.03125) }
+
+priv struct Lit { thick: f32, ink: V, light: f32, depth: f32, heat: f32 }
+
+/// The surface of the liquid at a place.
+priv fn Sea.surface(s: Sea, x: f32, y: f32) -> Lit {
+    let thick = s.planes[0].at(x, y) - EDGE
+    if thick <= 0.0 { return Lit { thick: 0.0, ink: BONE, light: 0.0, depth: 0.0, heat: 0.0 } }
+    // What else the drops carry changes slowly, so that of the nearest cell will do
+    let across = s.planes[0].wide
+    let at = (std.num.min(y.to_u64(), s.planes[0].tall - 1) * across + std.num.min(x.to_u64(), across - 1)) * 4
+    let own = std.f32.max(s.cells[at], 1e-5)
+    let reach = std.f32.min(s.cells[at + 1] / own, 60.0)
+    // Small drops shape the near slope, and the body they make together the wide one
+    let (ax, ay) = s.slope(0, x, y)
+    let (bx, by) = s.slope(1, x, y)
+    let (cx, cy) = s.slope(3, x, y)
+    let n = v3(
+        0.0f32 - (ax * reach * 0.42 + bx * reach * 0.30 + cx * 2.1), 0.0f32 - (ay * reach * 0.42 + by * reach * 0.30 + cy * 2.1),
+        std.f32.sqrt(std.f32.min(thick, 0.55)) * 1.15
+    ).unit()
+    let (ink, light) = wet(n)
+    Lit { thick, ink, light, depth: s.cells[at + 2] / own, heat: part(s.cells[at + 3] / own) }
+}
+
+priv fn shine(r: V, middle: V, spread: V) -> f32 {
+    let x = (r.x - middle.x) / spread.x
+    let y = (r.y - middle.y) / spread.y
+    let z = (r.z - middle.z) / spread.z
+    let far = x * x + y * y + z * z
+    if far > 9.0 { 0.0 } else { std.f32.exp(0.0f32 - far) }
+}
+
+/// How Blood's site lights its liquid: ruby from the upper left, with a long reflection of a lamp and two at the sides.
+priv fn wet(n: V) -> (V, f32) {
+    let r = v3(2.0f32 * n.x * n.z, 2.0f32 * n.y * n.z, 2.0f32 * n.z * n.z - 1.0)
+    let sun = std.f32.max(0.0, n.dot(v3(-0.56, -0.77, 0.30)))
+    let rim = (1.0f32 - n.z) * (1.0f32 - n.z)
+    let low = std.f32.max(0.0, n.x * 0.36 + n.y * 0.91)
+    let ruby = 0.43f32 + 0.48 * sun * sun + 0.45 * low * low * low + 0.31 * rim
+    let gleam = 1.28f32 * shine(r, v3(-0.41, -0.78, 0.47), v3(0.38, 0.109, 0.6)) + 0.42 * shine(r, v3(-0.46, -0.76, 0.54), v3(0.68, 0.29, 0.82))
+        + 0.91 * shine(r, v3(-0.88, -0.18, -0.17), v3(0.095, 0.31, 0.70)) + 0.64 * shine(r, v3(0.62, 0.63, -0.44), v3(0.31, 0.11, 0.65)) + rim * sun * 1.4
+    (mixed(v3(0.97, 0.037, 0.114).by(0.65f32 + 0.35 * ruby), BONE, rise(0.07, 1.0, gleam)), 0.1f32 + 0.87 * ruby + 0.42 * gleam)
+}
+
+priv fn blend(a: f32, b: f32, k: f32) -> f32 {
+    let h = std.f32.max(k - std.f32.abs(a - b), 0.0) / k
+    std.f32.min(a, b) - h * h * k * 0.25
+}
+
+priv fn ball(p: V, r: V) -> f32 {
+    let q = v3(p.x / r.x, p.y / r.y, p.z / r.z)
+    let k = std.f32.sqrt(q.dot(q))
+    let s = v3(q.x / r.x, q.y / r.y, q.z / r.z)
+    k * (k - 1.0) / std.f32.max(std.f32.sqrt(s.dot(s)), 1e-4)
+}
+
+/// A dummy head as used for binaural recordings, 1 high, its nose along Y.
+priv fn head(q: V) -> f32 {
+    let p = v3(std.f32.abs(q.x), q.y, q.z)
+    let d = ball(p.sub(v3(0.0, -0.03, 0.14)), v3(0.285, 0.36, 0.33))
+    d = blend(d, ball(p.sub(v3(0.0, 0.10, -0.12)), v3(0.20, 0.23, 0.24)), 0.14)
+    d = blend(d, ball(p.sub(v3(0.0, 0.335, 0.0)), v3(0.042, 0.075, 0.095)), 0.07)
+    d = 0.0f32 - blend(0.0f32 - d, ball(p.sub(v3(0.125, 0.375, 0.09)), v3(0.075, 0.07, 0.05)), 0.06)
+    d = blend(d, ball(p.sub(v3(0.0, 0.31, -0.165)), v3(0.085, 0.04, 0.022)), 0.03)
+    let across = std.f32.sqrt(p.x * p.x + (p.y + 0.05) * (p.y + 0.05)) - 0.155 - 0.05 * rise(0.38, 0.5, 0.0f32 - p.z)
+    d = blend(d, std.f32.max(across, std.f32.abs(p.z + 0.32) - 0.18), 0.07)
+    let e = p.sub(v3(0.325, -0.04, 0.03))
+    e.y += e.x * 0.7
+    let ear_ = ball(e, v3(0.085, 0.05, 0.145))
+    ear_ = 0.0f32 - blend(0.0f32 - ear_, ball(e.sub(v3(0.02, 0.05, 0.0)), v3(0.05, 0.04, 0.09)), 0.02)
+    blend(d, ear_, 0.03)
+}
+
+priv fn turned(p: V, c: f32, s: f32) -> V { v3(c * p.x + s * p.y, c * p.y - s * p.x, p.z) }
+
+/// The light on the head at a place in its square, or a negative number beside it.
+priv fn head_light(l: Lens, ax: f32, ay: f32) -> f32 {
+    if std.f32.abs(ax) > 0.72 || std.f32.abs(ay) > 0.86 { return -1.0 }
+    let c = std.f32.cos(l.turned)
+    let s = std.f32.sin(l.turned)
+    let start = turned(l.right.by(ax).add(l.up.by(ay)).by(0.62).sub(l.forward.by(0.8)), c, s)
+    let way = turned(l.forward, c, s)
+    let far = 0.0f32
+    let near = 1.0f32
+    for _ in 0..44u64 {
+        near = head(start.add(way.by(far)))
+        if near < 0.002 || far > 1.6 { break }
+        far += near * 0.9
+    }
+    if near > 0.012 { return -1.0 }
+    let p = start.add(way.by(far))
+    let h = 0.006f32
+    let n = v3(
+        head(v3(p.x + h, p.y, p.z)) - head(v3(p.x - h, p.y, p.z)), head(v3(p.x, p.y + h, p.z)) - head(v3(p.x, p.y - h, p.z)),
+        head(v3(p.x, p.y, p.z + h)) - head(v3(p.x, p.y, p.z - h))
+    ).unit()
+    let hollow = part(head(p.add(n.by(0.09))) / 0.09)
+    let n = turned(n, c, 0.0f32 - s)
+    let v = v3(n.dot(l.right), n.dot(l.up), 0.0f32 - n.dot(l.forward))
+    let sun = std.f32.max(v.dot(v3(-0.62, 0.66, 0.42).unit()), 0.0)
+    let away = 1.0f32 - part(v.z)
+    let rim = away * away * std.f32.sqrt(away)
+    let toward = std.f32.max(v.dot(v3(-0.35, 0.5, 0.8).unit()), 0.0)
+    let glint = std.f32.exp(std.f32.ln(toward + 1e-6) * 18.0)
+    (0.20f32 + 0.72 * sun) * (0.35f32 + 0.65 * hollow) + 0.55 * rim * (0.35f32 + std.f32.max(v.x, 0.0)) + 0.22 * glint
+}
+
+/// The light on what is dry at a cell, or a negative number where it is not.
+priv fn Bone.light(b: Bone, l: Lens, x: f32, y: f32) -> f32 {
+    if b.kind == .Drip {
+        if y < std.f32.min(b.y, b.foot_y) || y > std.f32.max(b.y, b.foot_y) { return -1.0 }
+        let along = (y - b.y) / (b.foot_y - b.y + 1e-3)
+        return if std.f32.abs(mix1(b.x, b.foot_x, along) - x) < 0.5 { 0.55 } else { -1.0 }
+    }
+    let ax = (x - b.x) / b.radius
+    let ay = (b.y - y) / b.radius
+    if std.f32.max(std.f32.abs(ax), std.f32.abs(ay)) > 1.0 { return -1.0 }
+    let d = std.f32.sqrt(ax * ax + ay * ay)
+    match b.kind {
+        .Ball => {
+            if d > 1.0 { return -1.0 }
+            let nz = std.f32.sqrt(1.0f32 - d * d)
+            let q = l.right.by(ax).add(l.up.by(ay)).sub(l.forward.by(nz)).by(2.3).add(v3(b.own * 7.0, b.own * 7.0, b.own * 7.0))
+            let sea = rise(0.35, 0.7, noise(q) * 0.65 + noise(q.by(2.7)) * 0.35)
+            let sun = std.f32.max(ax * -0.56 + ay * 0.62 + nz * 0.55, 0.0)
+            (0.05f32 + 1.05 * std.f32.exp(std.f32.ln(sun + 1e-6) * 0.8)) * (0.52f32 + 0.48 * sea) * (0.4f32 + 1.1 * b.level)
+        },
+        .Speaker => if std.f32.max(std.f32.abs(ax), std.f32.abs(ay)) < 0.62 { -1.0 } else { 0.62 },
+        // A ring with four ticks
+        _ => {
+            let pixel = 1.0f32 / b.radius
+            let tick = std.f32.min(std.f32.abs(ax), std.f32.abs(ay))
+            if std.f32.abs(d - 0.66) > pixel * 0.75 && (tick > pixel * 0.6 || d < 0.66 || d > 0.95) { -1.0 } else { b.level }
+        },
+    }
+}
+
+priv fn shore_of(x: f32, y: f32) -> f32 {
+    let a = std.f32.atan2(y, x)
+    2.02f32 + 0.16 * std.f32.sin(a * 3.0 + 0.6) + 0.10 * std.f32.sin(a * 5.0 - 1.1) + 0.045 * std.f32.sin(a * 11.0 + 2.0) - std.f32.sqrt(x * x + y * y)
+}
+
+/// The height of the pool at a place in its cells.
+priv fn wave_at(pool: [f32], x: f32, y: f32) -> f32 {
+    let side = player.POOL
+    let u = std.f32.clamp(x - 0.5, 0.0, side.to_f32() - 1.01)
+    let w = std.f32.clamp(y - 0.5, 0.0, side.to_f32() - 1.01)
+    let i = u.to_u64()
+    let j = w.to_u64()
+    let k = j * side + i
+    mix1(mix1(pool[k], pool[k + 1], u - i.to_f32()), mix1(pool[k + side], pool[k + side + 1], u - i.to_f32()), w - j.to_f32())
+}
+
+/// Ink, the side of its square, and how much of the ground around the square is wet.
+priv struct Stamp { ink: V, side: f32, film: f32 }
+
+/// The pool where a ray meets it.
+priv fn pool_mark(look: Look, mirror: Sea, basin: Basin, ray: V, down: f32, hit: V, shore: f32, x: f32, y: f32) -> Stamp {
+    let l = look.lens
+    let cell = player.POOL.to_f32() / (2.0f32 * player.POOL_HALF)
+    let u = (hit.x + player.POOL_HALF) * cell
+    let w = (hit.y + player.POOL_HALF) * cell
+    let edge = part(1.0f32 - shore / 0.10)
+    let lip = edge * edge
+    let out = 1.3f32 * lip / std.f32.sqrt(hit.x * hit.x + hit.y * hit.y + 1e-9)
+    let n = v3(hit.x * out - wave_at(basin.lean_x, u, w), hit.y * out - wave_at(basin.lean_y, u, w), 1.0).unit()
+    let steep = part(std.f32.sqrt(n.x * n.x + n.y * n.y) * 2.4)
+    let light = v3(l.forward.x - l.right.x, l.forward.y - l.right.y, 0.0).unit()
+    let toward = part((n.x * light.x + n.y * light.y) * 2.2)
+    let near = rise(l.away * -1.0 - 2.6, 1.4f32 - l.away, 0.0f32 - down)
+    let side = 0.17f32 + 0.10 * near + 0.55 * steep * toward + 0.3 * lip
+    let ink = mixed(WINE.by(1.25), CRIMSON.by(0.92), part(toward * steep * 2.0 + lip * 0.7))
+    // What hangs above is seen in it, broken by the waves
+    let ahead = v3(l.forward.x, l.forward.y, 0.0).unit()
+    let bx = x + n.dot(l.right) * 0.055 * look.across.to_f32()
+    let by = y - (n.x * ahead.x + n.y * ahead.y) * 0.085 * look.down.to_f32()
+    side += std.f32.min(mirror.haze_at(bx, by) * 0.12, 0.30)
+    let above = mirror.surface(bx, by)
+    if above.thick > 0.0 {
+        side = std.f32.max(side, above.light * 0.62)
+        ink = mixed(ink, above.ink.by(0.72), rise(0.0, 0.1, above.thick))
+    }
+    if steep > 0.08 {
+        let r = ray.sub(n.by(2.0f32 * ray.dot(n)))
+        let v = v3(r.dot(l.right), r.dot(l.up), r.dot(l.forward))
+        let gleam = (1.2f32 * shine(v, v3(-0.42, 0.86, 0.20), v3(0.34, 0.12, 0.5)) + 0.7 * shine(v, v3(0.70, 0.62, 0.35), v3(0.12, 0.3, 0.5))) * rise(0.08, 0.45, steep)
+        ink = mixed(ink, BONE, rise(0.25, 1.0, gleam))
+        side += gleam * 0.55
+    }
+    // Where the room ends
+    let wall = std.f32.max(std.f32.abs(hit.x), std.f32.abs(hit.y))
+    if std.f32.abs(wall - 1.0) < down * 0.5 / l.focal / std.f32.max(0.0f32 - ray.z, 0.2) {
+        side = std.f32.max(side, 0.34)
+        ink = mixed(ink, CRIMSON, 0.6)
+    }
+    side *= 0.45f32 + 0.55 * near
+    Stamp { ink, side, film: rise(0.75, 1.3, side) * 0.8 }
+}
+
+/// Work out a row of cells and print it.
+priv fn print_row(look: Look, j: u64, liquid: Sea, mirror: Sea, basin: Basin, bust: Bust, bones: [Bone], dark: [u8], mut out: [u8]) {
+    let l = look.lens
+    let bytes = look.wide * 4
+    let lines = out.len() / bytes
+    for i in 0..lines { let _ = std.slice.copy_from(mut out[i * bytes..(i + 1) * bytes], dark) }
+    let y = j.to_f32() + 0.5
+    let shift = if j % 2 == 1 { 0.5f32 } else { 0.0 }
+    let here: Vec<Bone> = []
+    for b in bones {
+        let top = if b.kind == .Drip { std.f32.min(b.y, b.foot_y) } else { b.y - b.radius }
+        let bottom = if b.kind == .Drip { std.f32.max(b.y, b.foot_y) } else { b.y + b.radius }
+        if y >= top && y <= bottom { here.push(b) }
+    }
+    let row = l.forward.add(l.up.by((l.y - y) / l.focal))
+    let cell = player.POOL.to_f32() / (2.0f32 * player.POOL_HALF)
+    for i in 0..look.across {
+        let x = i.to_f32() + 0.5 + shift
+        let mark = Stamp { ink: BONE, side: 0.0, film: 0.0 }
+
+        let ray = row.add(l.right.by((x - l.x) / l.focal))
+        let down = (player.POOL_AT - l.eye.z) / std.f32.min(ray.z, -1e-4)
+        let hit = l.eye.add(ray.by(down))
+        let shore = if ray.z < -1e-3 && std.f32.abs(hit.x) < 2.5 && std.f32.abs(hit.y) < 2.5 { wave_at(basin.shore, (hit.x + player.POOL_HALF) * cell, (hit.y + player.POOL_HALF) * cell) } else { -1.0f32 }
+        if shore > 0.0 {
+            mark = pool_mark(look, mirror, basin, ray.unit(), down, hit, shore, x, y)
+        } else {
+            // Dust far behind, and a breath of wine around the liquid
+            let star = hash(i.to_f32() + 71.0, j.to_f32() + 71.0)
+            if star > 0.9972 {
+                mark.side = (0.35f32 + 0.5 * hash(i.to_f32() + 9.0, j.to_f32() + 9.0))
+            } else {
+                let breath = liquid.haze_at(x, y) * 0.10
+                if breath > 0.01 { mark = Stamp { ink: WINE.by(1.35), side: std.f32.min(breath, 0.42), film: 0.0 } }
+            }
+        }
+
+        let dry_at = 1000.0f32
+        let marked = false
+        for b in here {
+            if marked || (b.depth >= dry_at && b.kind != .Mark) { continue }
+            let light = if b.kind == .Head { bust.at(x, y) } else { b.light(l, x, y) }
+            if light < 0.0 { continue }
+            dry_at = b.depth
+            marked = b.kind == .Mark
+            mark = Stamp { ink: BONE, side: light, film: light * light * rise(0.75, 1.05, light) }
+        }
+
+        if !marked {
+            let lit = liquid.surface(x, y)
+            if lit.thick > 0.0 && lit.depth < dry_at {
+                let over = rise(0.0, 0.10, lit.thick)
+                let near = rise(-2.0f32 - l.away, 1.1f32 - l.away, 0.0f32 - lit.depth)
+                let light = (lit.light + 0.22 * lit.heat) * (0.55f32 + 0.45 * near)
+                let gloss = rise(0.735, 1.16, light)
+                mark.ink = mixed(mark.ink, lit.ink.by(0.62f32 + 0.38 * near), over)
+                mark.side = mix1(mark.side, light, over)
+                mark.film = mix1(mark.film, mix1(std.f32.min(1.0, light * light) * 0.35, gloss * gloss, rise(0.1, 0.5, lit.thick)), over)
+            }
+        }
+        if mark.side <= 0.03 { continue }
+        mark.side = std.f32.clamp(mark.side + (hash(i.to_f32(), j.to_f32()) - 0.5) * 0.30 * rise(0.03, 0.4, mark.side), 0.0, 1.15)
+        print_stamp(mark, i.to_f32() + shift, look.grain, look.wide, lines, mut out)
+    }
+}
+
+/// How much of a pixel a square covers along one side, `far` pixels from its middle.
+priv fn covered(side: f32, far: f32) -> f32 { std.f32.clamp(0.5 * side - std.f32.abs(far) + 0.5, 0.0, std.f32.min(1.0, side)) }
+
+priv fn print_stamp(mark: Stamp, left: f32, grain: u64, wide: u64, lines: u64, mut out: [u8]) {
+    let side = mark.side * grain.to_f32()
+    let half = grain.to_f32() * 0.5
+    let from_x = std.f32.max(left * grain.to_f32() - 0.5, 0.0).ceil().to_u64()
+    let middle = left * grain.to_f32() + half
+    for y in 0..std.num.min(grain, lines) {
+        let high = covered(side, y.to_f32() + 0.5 - half)
+        for x in from_x..std.num.min(from_x + grain, wide) {
+            let a = std.f32.max(high * covered(side, x.to_f32() + 0.5 - middle), mark.film)
+            if a <= 0.0 { continue }
+            let at = (y * wide + x) * 4
+            out[at] = tone(mark.ink.x, a)
+            out[at + 1] = tone(mark.ink.y, a)
+            out[at + 2] = tone(mark.ink.z, a)
+        }
+    }
+}
+
+priv fn tone(ink: f32, a: f32) -> u8 { std.f32.clamp(DARK + (ink * 255.0 - DARK) * a + 0.5, 0.0, 255.0).to_u8() }

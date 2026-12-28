@@ -1,0 +1,131 @@
+// Writes XML elements, and changes to a document that leave the rest of its text as it is.
+namespace ear
+
+/// Text of new elements.
+pub struct XmlWriter {
+    /// What element names start with, like "adm:", to match the document they go into.
+    pub prefix: str = ""
+    /// Whether elements get lines of their own, and how deep the next one is.
+    pub pretty: bool = false
+    pub depth: u64 = 0
+    pub text: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn put_tag(mut w: XmlWriter, name: str, attributes: Vec<(str, str)>) {
+    w.text.push_bytes(std.bytes.of_str("<${w.prefix}$name"))
+    for (key, value) in attributes {
+        w.text.push_bytes(std.bytes.of_str(" $key=\""))
+        xml.escape_attr(mut w.text, value)
+        w.text.push_bytes(std.bytes.of_str("\""))
+    }
+}
+
+priv fn put_line(mut w: XmlWriter) {
+    if !w.pretty { return }
+    w.text.push_bytes(std.bytes.of_str("\n"))
+    for _ in 0..w.depth { w.text.push_bytes(std.bytes.of_str("  ")) }
+}
+
+/// Start an element that holds others.
+pub fn XmlWriter.open(mut w: XmlWriter, name: str, attributes: Vec<(str, str)>) {
+    put_line(mut w)
+    put_tag(mut w, name, attributes)
+    w.text.push_bytes(std.bytes.of_str(">"))
+    w.depth += 1
+}
+
+pub fn XmlWriter.close(mut w: XmlWriter, name: str) {
+    w.depth -= 1
+    put_line(mut w)
+    w.text.push_bytes(std.bytes.of_str("</${w.prefix}$name>"))
+}
+
+/// An element that holds text.
+pub fn XmlWriter.leaf(mut w: XmlWriter, name: str, attributes: Vec<(str, str)>, value: str) {
+    put_line(mut w)
+    put_tag(mut w, name, attributes)
+    w.text.push_bytes(std.bytes.of_str(">"))
+    xml.escape_text(mut w.text, value)
+    w.text.push_bytes(std.bytes.of_str("</${w.prefix}$name>"))
+}
+
+/// A part of a document's text to replace.
+priv struct Splice {
+    from: u64
+    to: u64
+    text: Vec<u8>
+}
+
+/// Changes to a document, made all at once.
+pub struct XmlChanges { priv splices: Vec<Splice> = [] }
+
+/// Put new text in place of a part of the document.
+pub fn XmlChanges.replace(mut c: XmlChanges, from: u64, to: u64, text: [u8]) { c.splices.push(Splice { from, to, text: text.to_vec() }) }
+
+/// Put text after what an element holds.
+pub fn XmlChanges.append(mut c: XmlChanges, t: XmlTree, node: u32, text: [u8]) { c.replace_children(t, node, [], text) }
+
+/// Remove the children with these names, and put text where the first of them was, or at the end if there was none.
+pub fn XmlChanges.replace_children(mut c: XmlChanges, t: XmlTree, node: u32, names: Vec<str>, text: [u8]) {
+    let (start, _, content_end, end) = t.span(node)
+    if t.is_single_tag(node) {
+        // `<a b="c"/>` becomes `<a b="c">...</a>`
+        let tag_end = end - 2
+        while tag_end > start && (t.text[tag_end - 1] == 32 || t.text[tag_end - 1] == 10 || t.text[tag_end - 1] == 13 || t.text[tag_end - 1] == 9) { tag_end -= 1 }
+        let whole = std.bytes.Bytes.new()
+        whole.push_bytes(std.bytes.of_str(">"))
+        whole.push_bytes(text)
+        whole.push_bytes(std.bytes.of_str("</${t.prefix_of(node)}${t.name(node)}>"))
+        c.replace(tag_end, end, whole.view_of())
+        return
+    }
+    let placed = false
+    let at = t.child(node)
+    while at != NO_NODE {
+        let gone = false
+        for name in names { gone = gone || t.named(at, name) }
+        if gone {
+            let (from, _, _, to) = t.span(at)
+            if placed {
+                c.replace(from, to, [])
+            } else {
+                c.replace(from, to, text)
+                placed = true
+            }
+        }
+        at = t.next(at)
+    }
+    if !placed { c.replace(content_end, content_end, text) }
+}
+
+/// The document's text with the changes made.
+pub fn XmlChanges.apply(mut c: XmlChanges, text: [u8]) -> Vec<u8> {
+    // What is put in front of a part that is replaced comes first
+    c.splices.sort_by(|a: Splice, b: Splice| {
+        if a.from < b.from || (a.from == b.from && a.to < b.to) { std.Ordering.Less }
+        else if a.from > b.from || a.to > b.to { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let out = std.bytes.Bytes.with_capacity(text.len() + 4096)
+    let at: u64 = 0
+    for s in c.splices {
+        out.push_bytes(text[at..s.from])
+        out.push_bytes(s.text)
+        at = s.to
+    }
+    out.push_bytes(text[at..])
+    std.bytes.Bytes.into_vec(out)
+}
+
+/// What the element's name starts with, like "adm:", or nothing.
+pub fn XmlTree.prefix_of(t: XmlTree, node: u32) -> str {
+    let (start, _, _, end) = t.span(node)
+    let at = start + 1
+    while at < end {
+        let b = t.text[at]
+        if b == 58 { return std.text.from_utf8_lossy(t.text[start + 1..at + 1]) }
+        if b == 32 || b == 62 || b == 47 || b == 10 || b == 13 || b == 9 { break }
+        at += 1
+    }
+    ""
+}

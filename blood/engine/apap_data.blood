@@ -1,0 +1,310 @@
+// Port of the C# player's ApapFile.cs and ApapData.cs: the filters and the preset of the Apap render mode, as apap.json and
+// its WAVE files hold them. Angles are in degrees, azimuths positive to the right as the unit counts them.
+namespace ear
+
+// The delay every sound goes through after its head filter reads between samples with a short low-pass kernel (measured on
+// the unit with a filter set whose delays are all zero): a sinc of this cutoff, as a fraction of half the sample rate, under
+// a Kaiser window. Assumed from a fit of the measured 11 taps, which it meets within 5e-6.
+priv const KERNEL_HALF: u64 = 5
+priv const KERNEL_CUTOFF: f64 = 0.9
+priv const KERNEL_BETA: f64 = 7.88
+priv const KERNEL_WINDOW_HALF: f64 = 5.5
+
+// The early room response fades out over its last samples while the late reverb fades in (measured: a raised cosine of this
+// length that ends this many samples before the end of the early response)
+priv const EARLY_FADE: u64 = 101
+priv const EARLY_FADE_BEFORE_END: u64 = 5
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct ApapFile {
+    format: str
+    sample_rate: u64
+    head_filters: ApapHeadFile
+    early_responses: ApapEarlyFile
+    late_reverb: ApapLateFile
+    /// Whether the preset has a room, and its direct-to-room ratio in dB
+    room: bool
+    direct_to_room: f64
+    lfe_low_pass: f64
+    /// The bed's virtual loudspeakers the preset places
+    speakers: Vec<ApapSpeakerFile>
+    /// What applies to a sound at the head when the preset says, see ApapLayout.at_head
+    at_head: Option<ApapSpeakerFile>
+    reverb_send_decorrelation: ApapDecorrelationFile
+}
+
+/// Head filters, `length` samples each, one after the other in their file.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct ApapHeadFile {
+    file: str
+    length: u64
+    /// Samples of lead-in of every filter, and the RMS power the set was stored with
+    modeling_delay: u64
+    diffuse_field_power_rms: f64
+    /// Azimuth and elevation of each filter
+    directions: Vec<Vec<f32>>
+    /// Three directions per triangle of the grid
+    triangles: Vec<Vec<u64>>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ApapEarlyFile {
+    file: str
+    length: u64
+    /// Azimuth of each response
+    azimuths: Vec<f32>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ApapLateFile {
+    file: str
+    length: u64
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct ApapSpeakerFile {
+    label: u64
+    azimuth: f64
+    elevation: f64
+    gain: f64
+    direct_to_room_adjustment: f64
+    distance: f64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ApapDecorrelationFile {
+    coefficient: f64
+    /// Per channel label, the delays in samples of the all-pass filters its reverb send goes through
+    delays: Map<str, Vec<u64>>
+}
+
+/// Head filters measured on a grid of directions, early room responses per azimuth, one late reverb, and the preset that
+/// places the bed's virtual loudspeakers.
+pub struct ApapData {
+    /// The only sample rate the filters are for.
+    pub sample_rate: u64
+    /// Samples between a sound going in and coming out: the lead-in of the head filters and the centre of the delay kernel.
+    pub latency: u64
+    /// Per measured direction, the left ear's filter, then the right ear's, with the delay kernel applied
+    priv head_kernels: Vec<f32>
+    priv kernel_length: u64
+    /// What the head filters are scaled by, to undo the level their set was stored with
+    priv direct_norm: f64
+    /// Per azimuth of the early room, the left ear's response, then the right ear's, already faded out
+    priv early: Vec<f32>
+    priv early_length: u64
+    priv early_azimuths: Vec<f64>
+    /// The late reverb of the left ear, then of the right ear, already faded in
+    priv late: Vec<f32>
+    /// Loudspeakers of the bed by channel label, and what applies to a sound at the head
+    priv preset: Vec<(u64, ApapPlace)>
+    priv head: ApapPlace
+    /// How a sound that is not a loudspeaker of the bed is moved along with the bed
+    priv layout: ApapLayout
+    priv direct_to_room: f64
+    priv room: bool
+    priv lfe_low_pass: f64
+    priv decorrelation: ApapDecorrelationFile
+    /// Three of the measured directions per triangle, and the inverse of the matrix of its corners
+    priv triangles: Vec<[u64; 3]>
+    priv inverses: Vec<[f64; 9]>
+    /// Triangles near each cell of a grid of directions, to find the triangle of a direction without trying them all
+    priv cells: Vec<Vec<u64>>
+}
+
+// The cells are this many degrees wide and high
+priv const CELL: f64 = 10.0
+priv const CELLS_AROUND: u64 = 36
+priv const CELLS_UP: u64 = 18
+
+/// Read the filters and the preset from the filter files.
+pub fn ApapData.load(files: Vec<FilterFile>) -> ApapData fails { Error } {
+    let .Some(json) = filter_file(files, "apap.json") else { fail Error.BadData }
+    let file = std.json.decode_bytes<ApapFile>(json) catch { _ => fail Error.BadData }
+    let head = file.head_filters
+    let early = file.early_responses
+    let count = head.directions.len()
+    let faded = EARLY_FADE + EARLY_FADE_BEFORE_END
+    if file.format != "admbw64-player/apap/1" || file.sample_rate == 0 || count == 0 || head.length == 0 || head.length > 65536 || !(head.diffuse_field_power_rms > 0.0)
+        || head.modeling_delay > 65536 || head.triangles.is_empty() || early.azimuths.is_empty() || early.length <= faded || file.late_reverb.length < early.length { fail Error.BadData }
+    for lengths in file.reverb_send_decorrelation.delays.values() {
+        for length in lengths { if length == 0 { fail Error.BadData } }
+    }
+
+    let preset: Vec<(u64, ApapPlace)> = []
+    for s in file.speakers { preset.push((s.label, place_in(s))) }
+    let layout = ApapLayout.new(preset)?
+    let at_head = if file.at_head is .Some(given) { place_in(given) } else { ApapLayout.at_head(layout) }
+
+    let head_taps = read_stereo_wave(files, head.file, file.sample_rate, count * head.length)?
+    let kernel_length = head.length + 2 * KERNEL_HALF
+    let kernel = delay_kernel()
+    let head_kernels: Vec<f32> = Vec.with_capacity(count * 2 * kernel_length)
+    let directions: Vec<Vec3> = []
+    for i in 0..count {
+        if head.directions[i].len() != 2 { fail Error.BadData }
+        directions.push(to_the_right(head.directions[i][0].to_f64(), head.directions[i][1].to_f64()))
+        for ear in 0..2u64 {
+            let from = (ear * count + i) * head.length
+            for n in 0..kernel_length {
+                let sum = 0.0
+                let k: u64 = if n + 1 > head.length { n + 1 - head.length } else { 0 }
+                while k < kernel.len() && k <= n {
+                    sum += kernel[k] * head_taps[from + n - k].to_f64()
+                    k += 1
+                }
+                head_kernels.push(sum.to_f32())
+            }
+        }
+    }
+    let triangles: Vec<[u64; 3]> = []
+    let inverses: Vec<[f64; 9]> = []
+    for corners in head.triangles {
+        if corners.len() != 3 || corners[0] >= count || corners[1] >= count || corners[2] >= count { fail Error.BadData }
+        let .Some(inverse) = inverse_of(directions[corners[0]], directions[corners[1]], directions[corners[2]]) else { fail Error.BadData }
+        triangles.push([corners[0], corners[1], corners[2]])
+        inverses.push(inverse)
+    }
+
+    // The room: early responses per azimuth that hand over to one late reverb
+    let azimuths = early.azimuths.len()
+    let late_length = file.late_reverb.length
+    let early_taps = read_stereo_wave(files, early.file, file.sample_rate, azimuths * early.length)?
+    let late = read_stereo_wave(files, file.late_reverb.file, file.sample_rate, late_length)?
+    let keep: Vec<f32> = []
+    let fade_start = (early.length - faded).to_f64()
+    for n in 0..late_length {
+        let cosine = (std.f64.PI / 2.0 * ((n.to_f64() - fade_start) / EARLY_FADE.to_f64()).clamp(0.0, 1.0)).cos()
+        keep.push((cosine * cosine).to_f32())
+    }
+    let early_responses: Vec<f32> = Vec.with_capacity(azimuths * 2 * early.length)
+    let early_azimuths: Vec<f64> = []
+    for i in 0..azimuths {
+        early_azimuths.push(early.azimuths[i].to_f64())
+        for ear in 0..2u64 {
+            let from = (ear * azimuths + i) * early.length
+            for n in 0..early.length { early_responses.push(early_taps[from + n] * keep[n]) }
+        }
+    }
+    for i in 0..late.len() { late[i] = late[i] * (1.0 - keep[i % late_length]) }
+    ApapData {
+        sample_rate: file.sample_rate, latency: head.modeling_delay + KERNEL_HALF, head_kernels, kernel_length
+        direct_norm: 1.0 / head.diffuse_field_power_rms, early: early_responses, early_length: early.length, early_azimuths, late
+        preset, head: at_head, layout, direct_to_room: file.direct_to_room, room: file.room, lfe_low_pass: file.lfe_low_pass
+        decorrelation: file.reverb_send_decorrelation, cells: cells_of(directions, triangles), triangles, inverses
+    }
+}
+
+priv fn place_in(s: ApapSpeakerFile) -> ApapPlace {
+    ApapPlace { direction: to_the_right(s.azimuth, s.elevation), gain: s.gain, direct_to_room: s.direct_to_room_adjustment, distance: s.distance }
+}
+
+/// The measured directions around a direction, a unit vector, and how much of each makes it up: the corners of the triangle
+/// the direction is in, with weights that add up to one. The triangle found last time for the same source is tried first.
+pub fn ApapData.locate(d: ApapData, direction: Vec3, mut hint: Option<u64>) -> ([u64; 3], [f64; 3]) {
+    let inside = -1e-9
+    let best: u64 = 0
+    let lowest = std.f64.NEG_INFINITY
+    if hint is .Some(last) && d.lowest(last, direction) >= inside {
+        best = last
+    } else {
+        let azimuth = direction.x.atan2(direction.y) * DEGREES
+        let elevation = direction.z.clamp(-1.0, 1.0).asin() * DEGREES
+        let column = std.num.min(((azimuth + 180.0) / CELL).max(0.0).to_u64(), CELLS_AROUND - 1)
+        let row = std.num.min(((elevation + 90.0) / CELL).max(0.0).to_u64(), CELLS_UP - 1)
+        for triangle in d.cells[row * CELLS_AROUND + column] {
+            let own = d.lowest(triangle, direction)
+            if own > lowest {
+                lowest = own
+                best = triangle
+            }
+        }
+        if lowest < inside {
+            // Not in a triangle of its cell, which rounding at a cell's edge can cause: try them all
+            for triangle in 0..d.triangles.len() {
+                let own = d.lowest(triangle, direction)
+                if own > lowest {
+                    lowest = own
+                    best = triangle
+                }
+            }
+        }
+    }
+    hint = .Some(best)
+    let weights = amounts(d.inverses[best], direction)
+    for i in 0..3u64 { weights[i] = weights[i].max(0.0) }
+    let sum = weights[0] + weights[1] + weights[2]
+    (d.triangles[best], [weights[0] / sum, weights[1] / sum, weights[2] / sum])
+}
+
+/// The smallest of the three amounts of a triangle's corners that make up a direction: negative outside the triangle.
+@inline
+pub fn ApapData.lowest(d: ApapData, triangle: u64, direction: Vec3) -> f64 {
+    let weights = amounts(d.inverses[triangle], direction)
+    weights[0].min(weights[1].min(weights[2]))
+}
+
+/// The early room response measured closest to an azimuth, positive to the right.
+pub fn ApapData.early_index(d: ApapData, azimuth: f64) -> u64 {
+    let best: u64 = 0
+    let closest = std.f64.INFINITY
+    for i in 0..d.early_azimuths.len() {
+        let way = azimuth - d.early_azimuths[i]
+        let distance = (way - 360.0 * (way / 360.0).round_ties_even()).abs()
+        if distance < closest {
+            closest = distance
+            best = i
+        }
+    }
+    best
+}
+
+priv fn cells_of(directions: Vec<Vec3>, triangles: Vec<[u64; 3]>) -> Vec<Vec<u64>> {
+    let cells: Vec<Vec<u64>> = []
+    let centres: Vec<Vec3> = []
+    for row in 0..CELLS_UP {
+        for column in 0..CELLS_AROUND {
+            cells.push([])
+            centres.push(to_the_right(-180.0 + (column.to_f64() + 0.5) * CELL, -90.0 + (row.to_f64() + 0.5) * CELL))
+        }
+    }
+    // A cell reaches at most this far from its centre, in degrees, with some margin
+    let reach = CELL * 2.0f64.sqrt() / 2.0 + 1.0
+    for t in 0..triangles.len() {
+        let (a, b, c) = (directions[triangles[t][0]], directions[triangles[t][1]], directions[triangles[t][2]])
+        let centre = a.add(b).add(c).normalized()
+        let radius = centre.dot(a).min(centre.dot(b).min(centre.dot(c))).clamp(-1.0, 1.0).acos()
+        let limit = (radius + reach * std.f64.PI / 180.0).min(std.f64.PI).cos()
+        for i in 0..cells.len() { if centres[i].dot(centre) >= limit { cells[i].push(t) } }
+    }
+    cells
+}
+
+priv fn delay_kernel() -> [f64; 11] {
+    let kernel: [f64; 11] = [0.0; 11]
+    for i in 0..kernel.len() {
+        let n = i.to_f64() - KERNEL_HALF.to_f64()
+        let sinc = if n == 0.0 { KERNEL_CUTOFF } else { (std.f64.PI * KERNEL_CUTOFF * n).sin() / (std.f64.PI * n) }
+        let position = n / KERNEL_WINDOW_HALF
+        kernel[i] = sinc * bessel(KERNEL_BETA * (1.0 - position * position).max(0.0).sqrt()) / bessel(KERNEL_BETA)
+    }
+    kernel
+}
+
+/// The modified Bessel function of the first kind and order zero, by its series.
+priv fn bessel(x: f64) -> f64 {
+    let sum = 1.0
+    let term = 1.0
+    for k in 1..64u64 {
+        let part = x / (2.0 * k.to_f64())
+        term *= part * part
+        sum += term
+    }
+    sum
+}

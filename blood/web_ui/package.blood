@@ -1,0 +1,17 @@
+/// The interface as a WebAssembly module, for the page.
+Package {
+    name: "web_ui"
+    caps: []
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "player" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.web", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "open_surface", "close_surface", "step_surface", "edit_surface", "read_surface_*"
+            "ui_show_file", "ui_notice", "ui_writing", "ui_modes", "ui_tick", "ui_commands", "ui_room"
+        ]
+    }
+}

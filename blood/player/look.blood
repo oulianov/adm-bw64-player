@@ -1,0 +1,70 @@
+// Colours and small parts shared by the views.
+namespace player
+
+pub fn white(a: f32) -> ui.Color { ui.Color { r: 1.0, g: 1.0, b: 1.0, a } }
+
+/// Objects are blood, and the channels of a bed bone.
+pub fn Model.color_of(m: Model, item: u64) -> ui.Color {
+    if m.is_fixed(item) { return ui.Color.from_rgb(BONE, 1.0) }
+    ui.Color.from_rgb(if m.items[item] is .Hoa { .. } { WINE } else { RED }, 1.0)
+}
+
+/// The name of an item: that of its channel in the file.
+pub fn Model.name_of(m: Model, item: u64) -> str {
+    let channels = channels_of(m.scene[0].items[item])
+    if channels.is_empty() { return "Item ${item + 1}" }
+    m.scene[0].names[channels[0]].clone()
+}
+
+pub const TEXT: u32 = 0xf4ede4
+pub const QUIET: u32 = 0xa8a099
+pub const FAINT: u32 = 0x7d756e
+pub const RED: u32 = 0xdc2626
+pub const WINE: u32 = 0x8a2035
+pub const BONE: u32 = 0xcfc7ba
+
+pub fn say(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: u32, face: u8 = 0) {
+    let style = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ui.Color.from_rgb(color, 1.0)) })
+    v.text(key, text, style)
+}
+
+/// A text that has the rest of a row, at its start or its end.
+pub fn say_in(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: u32, face: u8 = 0, at_end: bool = false) {
+    let style = v.style(ui.Style { font: ui.Font.aligned(size, face, if at_end { .Right } else { .Left }), color: .Some(ui.Color.from_rgb(color, 1.0)) })
+    v.text_box(key, text, .Fill, .Fixed { pt: (size * 1.4).ceil() }, style)
+}
+
+/// The surface panels lie on, through which the room shines a little.
+pub fn sheet(mut v: ui.View<Msg>, pad: f32, clips: bool = true) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x0c0c0c, 0.88)), border_w: 1.0, border: .Some(white(0.03))
+        radius: 4.0, pad: ui.Insets.all(pad), clip_children: clips
+    })
+}
+
+/// A small button with one or two letters that stays lit while it is on.
+pub fn letter(mut v: ui.View<Msg>, key: str, text: str, name: str, on: bool, lit: u32, move msg: Msg) {
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center), radius: 3.0, pad: ui.Insets.xy(0.0, 4.0)
+        bg: .Some(if on { ui.Color.from_rgb(lit, 1.0) } else { white(0.022) })
+        color: .Some(ui.Color.from_rgb(if on { 0x0c0c0cu32 } else { QUIET }, 1.0))
+    })
+    v.button_box(key, text, .Fixed { pt: 24.0 }, .Fixed { pt: 22.0 }, style, move msg)
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+    v.describe_click_label(name)
+}
+
+/// A slider with its name and value above it.
+pub fn slider(mut v: ui.View<Msg>, key: str, name: str, value: f64, shown: str, min: f64, max: f64, width: f32, send: |f64| -> Msg) {
+    v.col(key, ui.Box { gap: 0.0 }) { mut v =>
+        v.row("names", ui.Box {}) { mut v =>
+            say_in(mut v, "name", name, 12.0, QUIET)
+            say_in(mut v, "value", shown, 12.0, TEXT, 0, true)
+        }
+        ui.kit.slider(mut v, "slider", name, value.to_f32(), ui.kit.SliderSpec { min: min.to_f32(), max: max.to_f32(), width }, .Dark, |x| send(x.to_f64()))
+    }
+}
+
+pub fn small_button(mut v: ui.View<Msg>, key: str, label: str, kind: ui.kit.ButtonKind, disabled: bool, move msg: Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, size: .Md, radius: 4.0, disabled }, .Dark, move msg)
+}

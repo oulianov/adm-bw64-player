@@ -1,0 +1,534 @@
+// Chooses what to render from an ADM document, as BS.2127 section 5.2 and the reference renderer do
+// (ear.core.select_items.select_rendering_items with its default options), or makes a loudspeaker channel of each channel
+// of a plain multichannel WAVE.
+namespace ear
+
+/// Blocks this close to the next one are taken to touch it: times in files are rounded to 10 microseconds or so.
+priv const GAP_TOLERANCE: f64 = 0.001
+
+/// Where in the ADM document an item comes from.
+pub struct Origin {
+    /// Positions in the document's lists; None in a plain WAVE and in a document without objects
+    pub object: Option<u64> = .None
+    pub pack: Option<u64> = .None
+    /// Channel format and track UID of each of the item's channels
+    pub channels: Vec<u64> = []
+    pub tracks: Vec<u64> = []
+    /// Start in seconds of the audioObject, which the times of its blocks count from, and its gain with that of the
+    /// objects it is in.
+    pub start: f64 = 0.0
+    pub gain: f64 = 1.0
+}
+
+/// What to render of a file.
+pub struct Scene {
+    pub channels: u64
+    pub sample_rate: u64
+    pub items: Vec<Item>
+    /// Where each item comes from.
+    pub origins: Vec<Origin>
+    /// A display name for each of the file's channels.
+    pub names: Vec<str>
+    pub adm: Adm
+}
+
+/// Make the scene from the contents of a file's axml and chna chunks (empty when missing). The mask is dwChannelMask of
+/// a WAVE_FORMAT_EXTENSIBLE file, used when there is no ADM metadata; 0 stands for the usual layout of the channel count.
+pub fn Scene.load(axml: [u8], chna: [u8], common_definitions: [u8], channels: u64, sample_rate: u64, mask: u32) -> Scene fails { AdmError } {
+    let scene = Scene { channels, sample_rate, items: [], origins: [], names: [], adm: Adm.load(axml, chna, common_definitions)? }
+    for c in 0..channels { scene.names.push("Channel ${c + 1}") }
+    // No tracks means no ADM audio: a plain WAVE, or one whose axml chunk holds other metadata
+    if scene.adm.tracks.is_empty() { scene.plain_wave(mask)? } else { scene.select()? }
+    scene
+}
+
+pub fn Scene.select(mut s: Scene) fails { AdmError } {
+    s.adm.validate()?
+    for channel in mut s.adm.channels { fix_block_times(mut channel.blocks) }
+
+    // Matrix packs are not rendered; every other pack is offered with the channels of its nested packs
+    let packs: Vec<FlatPack> = []
+    for i in 0..s.adm.packs.len() {
+        if s.adm.packs[i].kind != .Matrix { packs.push(s.adm.flatten(i)) }
+    }
+    // Of each group of complementary objects only the first, which lists the others, is played
+    let ignored: Vec<u64> = []
+    for object in s.adm.objects {
+        for other in object.complementary { ignored.push(other) }
+    }
+
+    let paths: Vec<Vec<u64>> = []
+    s.adm.object_paths(mut paths)
+    if s.adm.programmes.is_empty() && s.adm.objects.is_empty() {
+        s.select_tracks([], packs)?
+        return
+    }
+    for path in paths {
+        if !path.any(|object: u64| ignored.contains(object)) { s.select_tracks(path, packs)? }
+    }
+}
+
+/// The audioObjects to render, each as the path of nested objects that leads to it: those of the programme (the one with
+/// the lowest ID when there are several), or all of them when there is no programme.
+pub fn Adm.object_paths(a: Adm, mut paths: Vec<Vec<u64>>) {
+    if !a.programmes.is_empty() {
+        let first: u64 = 0
+        for i in 1..a.programmes.len() {
+            if a.programmes[i].header.id < a.programmes[first].header.id { first = i }
+        }
+        for content in a.programmes[first].contents {
+            for object in a.contents[content].objects { a.nested_objects([object], mut paths) }
+        }
+        return
+    }
+    let nested: Vec<u64> = []
+    for object in a.objects {
+        for child in object.objects { nested.push(child) }
+    }
+    for i in 0..a.objects.len() {
+        if !nested.contains(i) { a.nested_objects([i], mut paths) }
+    }
+}
+
+/// Every path through nested objects that goes on from this one, parents before children.
+pub fn Adm.nested_objects(a: Adm, path: Vec<u64>, mut paths: Vec<Vec<u64>>) {
+    paths.push(path.clone())
+    for child in a.objects[path[path.len() - 1]].objects {
+        let longer = path.clone()
+        longer.push(child)
+        a.nested_objects(longer, mut paths)
+    }
+}
+
+pub fn Adm.flatten(a: Adm, root: u64) -> FlatPack {
+    let flat = FlatPack { root, slots: [] }
+    a.flatten_into([root], mut flat.slots)
+    flat
+}
+
+pub fn Adm.flatten_into(a: Adm, path: Vec<u64>, mut slots: Vec<PackSlot>) {
+    let pack = a.packs[path[path.len() - 1]]
+    for channel in pack.channels { slots.push(PackSlot { channel, packs: path.clone() }) }
+    for nested in pack.packs {
+        let longer = path.clone()
+        longer.push(nested)
+        a.flatten_into(longer, mut slots)
+    }
+}
+
+/// Add what one audioObject, at the end of a path of nested ones, has to render. Without a path, all tracks of the chna
+/// chunk are sorted into packs.
+pub fn Scene.select_tracks(mut s: Scene, path: Vec<u64>, packs: Vec<FlatPack>) fails { AdmError } {
+    let tracks: Vec<Option<u64>> = []
+    let silent: u64 = 0
+    let refs: Option<Vec<u64>> = .None
+    let owner = "the chna chunk"
+    if path.is_empty() {
+        for i in 0..s.adm.tracks.len() {
+            if s.adm.tracks[i].pack is .Some(pack) && s.adm.packs[pack].kind == .Matrix { continue }
+            tracks.push(.Some(i))
+        }
+    } else {
+        let object = s.adm.objects[path[path.len() - 1]]
+        for pack in object.packs {
+            if s.adm.packs[pack].kind == .Matrix { return }
+        }
+        for track in object.tracks {
+            if track is .Some(_) { tracks.push(track) } else { silent += 1 }
+        }
+        refs = .Some(object.packs.clone())
+        owner = "audioObject ${object.header.id}"
+    }
+    for track in tracks {
+        let .Some(at) = track else { continue }
+        let t = s.adm.tracks[at]
+        let id = t.header.id.clone()
+        let .Some(number) = t.number else { fail AdmError.Invalid { message: "Track UID $id has no track number, which the chna chunk should give." } }
+        if number < 1 || number > s.channels { fail AdmError.Invalid { message: "Track UID $id is on track $number, but the file has ${s.channels} channels." } }
+        if t.pack is .None { fail AdmError.Invalid { message: "Track UID $id has no audioPackFormat reference." } }
+        if t.channel is .None { fail AdmError.Invalid { message: "Track UID $id does not lead to an audioChannelFormat; coded formats are not supported." } }
+    }
+    for _ in 0..silent { tracks.push(.None) }
+
+    let solutions = allocate_packs(s.adm, packs, tracks, refs)
+    if solutions.len() != 1 {
+        let problem = if solutions.is_empty() { "Conflicting" } else { "Ambiguous" }
+        fail AdmError.Invalid { message: "$problem format references in $owner: its audioTrackUIDs do not fill its audioPackFormats in exactly one way." }
+    }
+    for use in solutions[0] { s.add_items(packs[use.pack], use.slots, path)? }
+}
+
+/// Make the items of one pack whose channels have been given tracks.
+pub fn Scene.add_items(mut s: Scene, pack: FlatPack, filled: Vec<Filled>, path: Vec<u64>) fails { AdmError } {
+    let kind = s.adm.packs[pack.root].kind
+    let mute = false
+    let gain: f64 = 1.0
+    for parent in path {
+        mute = mute || s.adm.objects[parent].mute
+        gain *= s.adm.objects[parent].gain
+    }
+    let object: Option<u64> = if path.is_empty() { .None } else { .Some(path[path.len() - 1]) }
+    let start = if object is .Some(at) { s.adm.objects[at].start ?? 0.0 } else { 0.0 }
+    let bed: Option<AtmosBed> = if kind == .DirectSpeakers { match_atmos_bed(s.adm, pack.root) } else { .None }
+
+    let hoa = Origin { object, pack: .Some(pack.root), start, gain }
+    let hoa_channels: Vec<u64> = []
+    let orders: Vec<i64> = []
+    let degrees: Vec<i64> = []
+    for i in 0..filled.len() {
+        // A silent track has nothing to render
+        let Filled.Track { track } = filled[i] else { continue }
+        let slot = pack.slots[i]
+        let file_channel = (s.adm.tracks[track].number ?? 1) - 1
+        let name = s.adm.channels[slot.channel].header.name.clone()
+        let origin = Origin { object, pack: .Some(slot.packs[slot.packs.len() - 1]), channels: [slot.channel], tracks: [track], start, gain }
+        match kind {
+            .Objects => {
+                let blocks = object_blocks(s.adm, slot.channel, object, if mute { 0.0 } else { gain })?
+                s.items.push(Item.Object { channel: file_channel, blocks })
+                s.origins.push(origin)
+                if object is .Some(at) && s.adm.objects[at].header.name != "" { name = s.adm.objects[at].header.name.clone() }
+                s.names[file_channel] = name
+            },
+            .DirectSpeakers => {
+                if mute { continue }
+                // An Atmos bed channel is rendered as the channel of the common definitions it stands for
+                let from = slot.channel
+                let pack_id = s.adm.packs[slot.packs[slot.packs.len() - 1]].header.id.clone()
+                if bed is .Some(match_) {
+                    from = match_.channels[i]
+                    pack_id = s.adm.packs[match_.pack].header.id.clone()
+                }
+                let metadata = s.adm.channels[from].speaker.clone()
+                metadata.pack = .Some(pack_id)
+                s.items.push(Item.Bed { channel: file_channel, metadata })
+                s.origins.push(origin)
+                s.names[file_channel] = name
+            },
+            .Hoa => {
+                if mute { continue }
+                hoa_channels.push(file_channel)
+                orders.push(s.adm.channels[slot.channel].order ?? 0)
+                degrees.push(s.adm.channels[slot.channel].degree ?? 0)
+                hoa.channels.push(slot.channel)
+                hoa.tracks.push(track)
+                s.names[file_channel] = name
+            },
+            .Matrix | .Binaural => {},
+        }
+    }
+    if !hoa_channels.is_empty() {
+        // Validation made sure all channels of the pack agree, so the first one speaks for the pack
+        let parameters = s.adm.hoa_of(pack.slots[0])?
+        let name = parameters.normalization ?? "SN3D"
+        let normalization = match name {
+            "SN3D" => Normalization.Sn3d,
+            "N3D" => Normalization.N3d,
+            "FuMa" => Normalization.FuMa,
+            _ => fail AdmError.Unsupported { message: "The ambisonics normalization $name is not known." },
+        }
+        s.items.push(Item.Hoa { channels: hoa_channels, metadata: HoaMetadata { orders, degrees, normalization } })
+        s.origins.push(hoa)
+    }
+}
+
+/// The blocks of an Objects channel in file time, with the audioObject's start, duration and gain applied.
+priv fn object_blocks(a: Adm, channel: u64, object: Option<u64>, gain: f64) -> Vec<Block> fails { AdmError } {
+    let object_start: Option<f64> = .None
+    let object_duration: Option<f64> = .None
+    if object is .Some(at) {
+        object_start = a.objects[at].start
+        object_duration = a.objects[at].duration
+    }
+    let id = a.channels[channel].header.id.clone()
+    let blocks: Vec<Block> = Vec.with_capacity(a.channels[channel].blocks.len())
+    let last_end = std.f64.NEG_INFINITY
+    for block in a.channels[channel].blocks {
+        let start: Option<f64> = .None
+        let duration: Option<f64> = .None
+        let interpolation: Option<f64> = if block.jump { .Some(block.interpolation ?? 0.0) } else { .None }
+        if block.start is .Some(from) {
+            start = .Some((object_start ?? 0.0) + from)
+            let length = block.duration ?? 0.0
+            // A block may not outlast its object: cut it short, as the reference's timing fix does
+            if object_duration is .Some(limit) && from + length > limit {
+                if from >= limit { fail AdmError.Invalid { message: "An audioBlockFormat of $id starts after the end of its audioObject." } }
+                length = limit - from
+            }
+            duration = .Some(length)
+        } else if object_start.is_some() || object_duration.is_some() {
+            // An untimed block lasts as long as its object, which may have no end
+            start = .Some(object_start ?? 0.0)
+            duration = .Some(object_duration ?? std.f64.INFINITY)
+        }
+        if interpolation is .Some(length) && duration is .Some(limit) && length > limit { interpolation = duration }
+
+        let from = start ?? 0.0
+        if from < last_end - 1e-9 { fail AdmError.Invalid { message: "An audioBlockFormat of $id overlaps the block before it." } }
+        last_end = from + (duration ?? std.f64.INFINITY)
+        let metadata = block.metadata
+        metadata.gain *= gain
+        blocks.push(Block { metadata, start, duration, interpolation })
+    }
+    blocks
+}
+
+/// The reference's fixes for block times (ear.fileio.adm.timing_fixes), applied where it would otherwise refuse to
+/// render: a block that runs into the next one is cut, a rounding gap before the next one is closed, and an interpolation
+/// longer than its block is shortened. Real gaps between blocks are kept.
+priv fn fix_block_times(mut blocks: Vec<AdmBlock>) {
+    for i in 0..blocks.len() {
+        let .Some(start) = blocks[i].start else { continue }
+        if i + 1 < blocks.len() && blocks[i + 1].start is .Some(next) && next - (start + (blocks[i].duration ?? 0.0)) < GAP_TOLERANCE {
+            blocks[i].duration = .Some(next - start)
+        }
+        if blocks[i].jump && blocks[i].interpolation is .Some(length) && length > (blocks[i].duration ?? 0.0) { blocks[i].interpolation = blocks[i].duration }
+    }
+}
+
+/// The values the packs on the way to an HOA channel and its block may all give, and must agree on.
+pub fn Adm.hoa_of(a: Adm, slot: PackSlot) -> HoaParameters fails { AdmError } {
+    let found = a.channels[slot.channel].hoa.clone()
+    for pack in slot.packs {
+        let p = a.packs[pack].hoa
+        let conflict = (p.normalization.is_some() && found.normalization.is_some() && p.normalization != found.normalization) || (p.reference_distance.is_some() && found.reference_distance.is_some() && p.reference_distance != found.reference_distance) || (p.screen_ref.is_some() && found.screen_ref.is_some() && p.screen_ref != found.screen_ref)
+        if conflict { fail AdmError.Invalid { message: "Conflicting ambisonics parameters on the way from ${a.packs[slot.packs[0]].header.id} to ${a.channels[slot.channel].header.id}." } }
+        if found.normalization is .None { found.normalization = p.normalization.clone() }
+        if found.reference_distance is .None { found.reference_distance = p.reference_distance }
+        if found.screen_ref is .None { found.screen_ref = p.screen_ref }
+    }
+    found
+}
+
+/// The checks the reference makes on the whole document before selecting anything (validate_structure), without those for
+/// Matrix content, which is not rendered.
+pub fn Adm.validate(a: Adm) fails { AdmError } {
+    let object_children: Vec<Vec<u64>> = []
+    for object in a.objects { object_children.push(object.objects.clone()) }
+    if has_loop(object_children) { fail AdmError.Invalid { message: "The audioObject references go in a loop." } }
+    let pack_children: Vec<Vec<u64>> = []
+    for pack in a.packs { pack_children.push(pack.packs.clone()) }
+    if has_loop(pack_children) { fail AdmError.Invalid { message: "The audioPackFormat references go in a loop." } }
+
+    for channel in a.channels {
+        let id = channel.header.id.clone()
+        let filtered = channel.speaker.low_pass.is_some() || channel.speaker.high_pass.is_some()
+        if (channel.kind == .Objects || channel.kind == .Hoa) && filtered { fail AdmError.Invalid { message: "$id is not a loudspeaker channel, and must not have frequency information." } }
+        if channel.kind == .Hoa {
+            if channel.block_count != 1 { fail AdmError.Invalid { message: "The ambisonics channel $id must have exactly one audioBlockFormat, but has ${channel.block_count}." } }
+            if channel.has_equation || channel.order is .None || channel.degree is .None { fail AdmError.Invalid { message: "The ambisonics channel $id must have an order and a degree, and no equation." } }
+        }
+    }
+
+    for i in 0..a.packs.len() {
+        let pack = a.packs[i]
+        let id = pack.header.id.clone()
+        for c in pack.channels {
+            if a.channels[c].kind != pack.kind { fail AdmError.Invalid { message: "$id contains ${a.channels[c].header.id}, which is of another type." } }
+        }
+        for p in pack.packs {
+            if a.packs[p].kind != pack.kind { fail AdmError.Invalid { message: "$id contains ${a.packs[p].header.id}, which is of another type." } }
+        }
+        // Each channel may be reached in one way only
+        let flat = a.flatten(i)
+        for x in 1..flat.slots.len() {
+            for y in 0..x {
+                if flat.slots[x].channel == flat.slots[y].channel { fail AdmError.Invalid { message: "${a.channels[flat.slots[x].channel].header.id} is included more than once in $id." } }
+            }
+        }
+        if pack.kind == .Hoa && !flat.slots.is_empty() {
+            let first = a.hoa_of(flat.slots[0])?
+            for x in 1..flat.slots.len() {
+                let channel = a.channels[flat.slots[x].channel]
+                let other = a.hoa_of(flat.slots[x])?
+                let same = (other.normalization ?? "SN3D") == (first.normalization ?? "SN3D") && (other.reference_distance ?? 0.0) == (first.reference_distance ?? 0.0) && (other.screen_ref ?? false) == (first.screen_ref ?? false)
+                let lead = a.channels[flat.slots[0].channel]
+                if !same || channel.start != lead.start || channel.duration != lead.duration {
+                    fail AdmError.Invalid { message: "All channels of the ambisonics $id must share the same normalization, nfcRefDist, screenRef, rtime and duration." }
+                }
+                for y in 0..x {
+                    let before_it = a.channels[flat.slots[y].channel]
+                    if before_it.order == channel.order && before_it.degree == channel.degree { fail AdmError.Invalid { message: "Duplicate orders and degrees in the ambisonics $id." } }
+                }
+            }
+        }
+    }
+}
+
+/// Whether following children from anywhere can lead back to the same place.
+priv fn has_loop(children: Vec<Vec<u64>>) -> bool {
+    // Take away the nodes whose children are all gone until nothing changes; a loop never goes
+    let gone: Vec<bool> = Vec.filled(children.len(), false)
+    loop {
+        let changed = false
+        let left = false
+        for i in 0..children.len() {
+            if gone[i] { continue }
+            if children[i].all(|child: u64| gone[child]) {
+                gone[i] = true
+                changed = true
+            } else {
+                left = true
+            }
+        }
+        if !left { return false }
+        if !changed { return true }
+    }
+}
+
+/// The pack of the common definitions an Atmos bed stands for and, for each channel of the bed in order, the channel of
+/// the common definitions to render it as.
+priv struct AtmosBed {
+    pack: u64
+    channels: Vec<u64>
+}
+
+/// The roles of the loudspeakers of the common packs beds stand for, without the LFE, the pack, and the channel for each
+/// role. The channels are named here instead of taken from the pack by position: the EAR Production Suite pairs a bed
+/// without LFE with the pack that has one, and the common definitions list the wrong side channels in AP_00010016.
+priv struct BedLayout {
+    roles: str
+    pack: str
+    channels: str
+}
+
+priv const BED_LAYOUTS: [BedLayout; 5] = [
+    BedLayout { roles: "l r ", pack: "AP_00010002", channels: "0001 0002" }
+    BedLayout { roles: "l r c ", pack: "AP_0001000a", channels: "0001 0002 0003" }
+    BedLayout { roles: "l r c lss rss ", pack: "AP_0001000c", channels: "0001 0002 0003 0005 0006" }
+    BedLayout { roles: "l r c lss rss lrs rrs ", pack: "AP_0001000f", channels: "0001 0002 0003 000a 000b 001c 001d" }
+    BedLayout { roles: "l r c lss rss lrs rrs lts rts ", pack: "AP_00010016", channels: "0001 0002 0003 000a 000b 001c 001d 0013 0014" }
+]
+
+/// Recognises the bed of a Dolby Atmos master: a DirectSpeakers pack with Cartesian positions whose channels are named
+/// RoomCentricLeft and so on, with speaker labels like RC_L. The EAR knows no such loudspeakers, so the bed is treated as
+/// the pack of the common definitions it stands for, the way the EAR Production Suite does (cartesianspeakerlayouts.cpp).
+priv fn match_atmos_bed(a: Adm, pack: u64) -> Option<AtmosBed> {
+    if a.packs[pack].header.common || !a.packs[pack].packs.is_empty() { return .None }
+    let roles: Vec<str> = []
+    let speakers: u64 = 0
+    for c in a.packs[pack].channels {
+        let channel = a.channels[c]
+        let name = std.text.ascii_lower_str(channel.header.name)
+        let role = if name.starts_with("roomcentric") { bed_role(name[11..]) } else { "" }
+        if role == "" && !channel.speaker.labels.is_empty() {
+            let label = std.text.ascii_lower_str(channel.speaker.labels[0])
+            if label.starts_with("rc_") { role = bed_role(label[3..]) }
+        }
+        if role == "" { return .None }
+        if role != "lfe" { speakers += 1 }
+        roles.push(role)
+    }
+    let lfes = roles.len() - speakers
+    for layout in BED_LAYOUTS {
+        let count = layout.roles.count(" ")
+        if count != speakers { continue }
+        // Beds smaller than 5.1 have no LFE
+        if lfes > 1 || (lfes == 1 && count < 5) { return .None }
+        let channels: Vec<u64> = []
+        for role in roles {
+            if role == "lfe" {
+                channels.push(a.common_place("AC_00010004"))
+                continue
+            }
+            let at = " ${layout.roles}".find(" $role ") catch { _ => return .None }
+            let before_it: view str = layout.roles[0..at]
+            let index = before_it.count(" ")
+            channels.push(a.common_place("AC_0001${layout.channels[index * 5..index * 5 + 4]}"))
+        }
+        // Only 5.1 has a pack of its own next to the one without LFE
+        return .Some(AtmosBed { pack: a.common_place(if lfes == 1 && count == 5 { "AP_00010003" } else { layout.pack }), channels })
+    }
+    .None
+}
+
+pub fn Adm.common_place(a: Adm, id: str) -> u64 {
+    if a.ids.get_cloned(std.text.ascii_lower_str(id)) is .Some(place) { place.index } else { 0 }
+}
+
+/// The role of a bed channel, by its name without "RoomCentric" or its speaker label without "RC_". A 5.1 bed calls its
+/// surrounds Ls and Rs or Lss and Rss, depending on the tool that wrote it.
+priv fn bed_role(name: str) -> str {
+    match name {
+        "left" | "l" => "l",
+        "right" | "r" => "r",
+        "center" | "c" => "c",
+        "lfe" => "lfe",
+        "leftsurround" | "leftsidesurround" | "ls" | "lss" => "lss",
+        "rightsurround" | "rightsidesurround" | "rs" | "rss" => "rss",
+        "leftrearsurround" | "lrs" => "lrs",
+        "rightrearsurround" | "rrs" => "rrs",
+        "lefttopsurround" | "lts" => "lts",
+        "righttopsurround" | "rts" => "rts",
+        _ => "",
+    }
+}
+
+/// The loudspeaker label for each bit of a WAVE channel mask, in a layout with one pair of surrounds and in one with
+/// both side and back surrounds.
+priv const MASK_LABELS: [str; 18] = ["M+030", "M-030", "M+000", "LFE1", "M+110", "M-110", "M+SC", "M-SC", "M+180", "M+110", "M-110", "T+000", "U+030", "U+000", "U-030", "U+110", "U+180", "U-110"]
+priv const SEVEN_LABELS: [str; 18] = ["M+030", "M-030", "M+000", "LFE1", "M+135", "M-135", "M+SC", "M-SC", "M+180", "M+090", "M-090", "T+000", "U+045", "U+000", "U-045", "U+135", "U+180", "U-135"]
+
+/// The loudspeaker labels of a WAVE channel mask, in the order of the channels.
+pub fn mask_labels(mask: u32) -> Vec<str> {
+    // What a surround or height pair is called depends on which other pairs the layout has
+    let seven = (mask & 0x600) != 0 && (mask & 0x30) != 0
+    let labels: Vec<str> = []
+    for bit in 0..18 {
+        if (mask >> bit.to_u32()) & 1 == 1 { labels.push(if seven { SEVEN_LABELS[bit].clone() } else { MASK_LABELS[bit].clone() }) }
+    }
+    labels
+}
+
+/// One loudspeaker channel per channel of a file without ADM metadata, from its channel mask.
+pub fn Scene.plain_wave(mut s: Scene, given: u32) fails { AdmError } {
+    let mask = given
+    if mask == 0 {
+        mask = match s.channels {
+            1 => 0x4,
+            2 => 0x3,
+            3 => 0x7,
+            4 => 0x33,
+            5 => 0x37,
+            6 => 0x3f,
+            7 => 0x70f,
+            8 => 0x63f,
+            10 => 0x2d03f,
+            12 => 0x2d63f,
+            _ => fail AdmError.Unsupported { message: "There is no usual loudspeaker layout for ${s.channels} channels without a channel mask." },
+        }
+    }
+    let labels = mask_labels(mask)
+    if mask > 0x3ffff || labels.len() != s.channels { fail AdmError.Unsupported { message: "The channel mask of the file is not a known layout for ${s.channels} channels." } }
+
+    // The pack whose loudspeakers are exactly these
+    let pack: Option<u64> = .None
+    for i in 0..s.adm.packs.len() {
+        let p = s.adm.packs[i]
+        if pack.is_some() || p.kind != .DirectSpeakers || !p.packs.is_empty() || p.channels.len() != labels.len() { continue }
+        if p.channels.all(|c: u64| labels.contains(plain_label(s.adm.channels[c]))) { pack = .Some(i) }
+    }
+    for i in 0..labels.len() {
+        // Positions, the LFE's low-pass and the pack come from the common definitions, which know these labels
+        for c in 0..s.adm.channels.len() {
+            let channel = s.adm.channels[c]
+            if channel.kind != .DirectSpeakers || plain_label(channel) != labels[i] { continue }
+            let metadata = channel.speaker.clone()
+            metadata.labels = [labels[i].clone()]
+            if pack is .Some(at) { metadata.pack = .Some(s.adm.packs[at].header.id.clone()) }
+            s.items.push(Item.Bed { channel: i, metadata })
+            s.names[i] = channel.header.name.clone()
+            s.origins.push(Origin { pack, channels: [c] })
+            break
+        }
+    }
+}
+
+/// The label of a channel of the common definitions without its urn.
+priv fn plain_label(channel: AdmChannel) -> str {
+    if channel.speaker.labels.is_empty() { return "" }
+    let label = channel.speaker.labels[0].clone()
+    let from = label.rfind(":") catch { _ => return label }
+    if label[from + 1..] == "LFE" { return "LFE1" }
+    label[from + 1..].clone()
+}

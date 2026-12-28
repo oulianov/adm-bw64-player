@@ -1,0 +1,567 @@
+// Port of the C# player's ApapRenderer.cs, with the live edits of source positions.
+namespace ear
+
+/// How much of a sound goes to the room, from none (0) to all (1): the unit's default, which the presets keep.
+priv const ROOM_BLEND: f64 = 0.5
+// The unit's default distance curve: no gain change up to the reference distance, then inversely with the distance, within
+// the range of gains it allows
+priv const REFERENCE_DISTANCE: f64 = 1.0
+priv const MAX_DISTANCE: f64 = 1000.0
+priv const MAX_DISTANCE_GAIN: f64 = 10.0
+/// What the unit plays the LFE louder by, on top of the preset's gain for it (measured: 9.99 dB).
+priv const LFE_BOOST: f64 = 3.1583
+/// The LFE low-pass is a second-order Butterworth filter.
+priv const LFE_Q: f64 = 0.70710678118654752
+/// An all-pass filter of the reverb send has faded by 120 dB after this many trips around its delay.
+priv const DECORRELATOR_TRIPS: u64 = 12
+
+// Sums of spectra, two each for the ears: sources that did not change, then changed sources as they were and as they are
+priv const STEADY: u64 = 0
+priv const FROM_OLD: u64 = 2
+priv const TO_NEW: u64 = 4
+
+/// What a source is rendered with at one moment: its gains, the early room response of its azimuth, and the three measured
+/// directions that make up its head filter with their weights.
+@derive(Copy)
+priv struct ApapState {
+    audible: bool = false
+    direct: f32 = 0.0
+    room: f32 = 0.0
+    early: u64 = 0
+    corners: [u64; 3] = [0; 3]
+    weights: [f32; 3] = [0.0; 3]
+}
+
+priv fn same_filter(a: ApapState, b: ApapState) -> bool {
+    for i in 0..3u64 { if a.corners[i] != b.corners[i] || a.weights[i] != b.weights[i] { return false } }
+    true
+}
+
+/// A first-order all-pass filter around a delay (Schroeder's), which blurs a signal in time without colouring it.
+priv struct ApapAllPass {
+    line: Vec<f32>
+    at: u64 = 0
+}
+
+pub fn ApapAllPass.process(mut f: ApapAllPass, mut samples: [f32], coefficient: f32) {
+    for i in 0..samples.len() {
+        let held = f.line[f.at]
+        let forward = samples[i] - coefficient * held
+        samples[i] = held + coefficient * forward
+        f.line[f.at] = forward
+        f.at = if f.at + 1 == f.line.len() { 0 } else { f.at + 1 }
+    }
+}
+
+priv struct ApapSource {
+    item: u64
+    channel: u64
+    cursor: Cursor = Cursor {}
+    /// Where a bed channel is, as a vector from the listener
+    position: Vec3 = FRONT
+    /// The virtual loudspeaker of a bed channel the preset places; none for sounds that are moved along with the bed
+    speaker: Option<ApapPlace> = .None
+    decorrelator: Vec<ApapAllPass> = []
+    /// Samples the decorrelator still rings for, and how long it rings after a sound
+    ringing: u64 = 0
+    ring_time: u64 = 0
+
+    /// The last samples, as many as the FFT takes, and their spectra at each of the last blocks, in a ring
+    window: Vec<f32>
+    history_re: Vec<f32>
+    history_im: Vec<f32>
+    active: Vec<bool>
+    quiet: u64
+
+    /// Spectra of the pieces of the head filter, left ear then right ear: the one in use and the one before it
+    filter_re: Vec<f32>
+    filter_im: Vec<f32>
+    old_filter_re: Vec<f32>
+    old_filter_im: Vec<f32>
+    /// What the filter in use was made for
+    filter: ApapState = ApapState {}
+    has_filter: bool = false
+
+    /// At the end of the current block and of the one before
+    now: ApapState = ApapState {}
+    before: ApapState = ApapState {}
+    /// Whether `now` is known: it is not while nothing of the source can be heard
+    primed: bool = false
+    hint: Option<u64> = .None
+}
+
+priv struct ApapLfe {
+    channel: u64
+    delay: DelayLine
+    /// State of the low-pass filter
+    first: f64 = 0.0
+    second: f64 = 0.0
+}
+
+/// How sounds and filters are cut in pieces of one block, each applied to the spectrum of the last two blocks or more, and
+/// the spectra that are worked with.
+priv struct ApapSpectra {
+    fft: RealFft
+    block: u64
+    bins: u64
+    partitions: u64
+    head_partitions: u64
+    early_partitions: u64
+    /// Blocks it takes for sound to leave a source's window
+    window_blocks: u64
+    /// Where in the rings of the sources the current block is
+    head: u64 = 0
+    /// Spectra of the pieces of each early room response, left ear then right ear
+    early_re: Vec<f32> = []
+    early_im: Vec<f32> = []
+    sum_re: Vec<f32>
+    sum_im: Vec<f32>
+    time: Vec<f32>
+}
+
+/// An approximation of how Apap's spatial mixer renders a bed and objects to headphones, rebuilt from measurements of the
+/// unit: every sound is a point source through the head filter of its direction (the three measured directions around it,
+/// blended), next to an early room response for its azimuth and a late reverb shared by all sounds. Bed channels come from
+/// the virtual loudspeakers a preset places; the LFE is only low-passed. Output channel 0 is the left ear, 1 the right ear.
+pub struct ApapRenderer {
+    priv data: ApapData
+    priv block: u64
+    priv sample_rate: f64
+    /// The delay of the unit, which every sound goes through: the lead-in of the head filters and the delay behind them.
+    pub latency: u64
+    priv sources: Vec<ApapSource> = []
+    priv lfes: Vec<ApapLfe> = []
+    priv spectra: ApapSpectra
+    priv late: FilterMatrix
+    priv send: Channels
+    priv reverb: Channels
+    priv faded: Vec<f32>
+    priv scratch: Vec<f32>
+    /// The low-pass of the LFE, and its level
+    priv lfe_filter: [f64; 4]
+    priv lfe_gain: f32
+}
+
+/// Prepare to render items of a file, which `process` is given again for every block. HOA items are left out. Fails for a
+/// sample rate that is not that of the filters.
+pub fn ApapRenderer.new(move data: ApapData, items: Vec<Item>, block: u64, sample_rate: u64) -> ApapRenderer fails { Error } {
+    if sample_rate != data.sample_rate { fail Error.SampleRate }
+    let size: u64 = 8
+    while size < 2 * block { size *= 2 }
+    let fft = RealFft.new(size)
+    let bins = fft.bins
+    let head_partitions = (data.kernel_length + block - 1) / block
+    let early_partitions = if data.room { (data.latency + data.early_length + block - 1) / block } else { 0 }
+    let spectra = ApapSpectra {
+        fft, block, bins, partitions: std.num.max(head_partitions, early_partitions), head_partitions, early_partitions
+        window_blocks: (size + block - 1) / block
+        sum_re: Vec.filled(6 * bins, 0.0), sum_im: Vec.filled(6 * bins, 0.0), time: Vec.filled(size, 0.0)
+    }
+    // The room comes out as late as the direct sound does
+    let late_length = data.late.len() / 2
+    let taps: Vec<f32> = Vec.filled(2 * (data.latency + late_length), 0.0)
+    let late = FilterMatrix.new(1, 2, block, data.latency + late_length)
+    if data.room {
+        ApapSpectra.prepare_early(mut spectra, data)
+        for ear in 0..2u64 {
+            let from = ear * (data.latency + late_length) + data.latency
+            let _ = std.slice.copy_from(mut taps[from..from + late_length], data.late.view_of()[ear * late_length..(ear + 1) * late_length])
+        }
+        late.set_routes([0, 0], [0, 1], taps, false)
+    }
+
+    let omega = 2.0 * std.f64.PI * data.lfe_low_pass / sample_rate.to_f64()
+    let alpha = omega.sin() / (2.0 * LFE_Q)
+    let scale = 1.0 + alpha
+    let lfe_level = if preset_place(data.preset, APAP_LFE) is .Some(place) { place.gain } else { 1.0 }
+    let r = ApapRenderer {
+        block, sample_rate: sample_rate.to_f64(), latency: data.latency, spectra, late, send: Channels.new(1, block), reverb: Channels.new(2, block)
+        faded: Vec.filled(block, 0.0), scratch: Vec.filled(block, 0.0)
+        lfe_filter: [(1.0 - omega.cos()) / 2.0 / scale, (1.0 - omega.cos()) / scale, -2.0 * omega.cos() / scale, (1.0 - alpha) / scale]
+        lfe_gain: (lfe_level * LFE_BOOST).to_f32(), data
+    }
+    for i in 0..items.len() {
+        match items[i] {
+            .Object { channel, .. } => r.add_source(items, i, channel),
+            .Bed { channel, metadata } => {
+                if is_headphone_lfe(metadata) {
+                    r.lfes.push(ApapLfe { channel, delay: DelayLine.new(block, r.data.latency) })
+                } else {
+                    r.add_source(items, i, channel)
+                }
+            },
+            .Hoa { .. } => {},
+        }
+    }
+    r
+}
+
+pub fn ApapRenderer.add_source(mut r: ApapRenderer, items: Vec<Item>, item: u64, channel: u64) {
+    let history = r.spectra.partitions * r.spectra.bins
+    let pieces = 2 * r.spectra.head_partitions * r.spectra.bins
+    let s = ApapSource {
+        item, channel, window: Vec.filled(r.spectra.fft.size, 0.0), history_re: Vec.filled(history, 0.0), history_im: Vec.filled(history, 0.0)
+        active: Vec.filled(r.spectra.partitions, false), quiet: r.spectra.window_blocks
+        filter_re: Vec.filled(pieces, 0.0), filter_im: Vec.filled(pieces, 0.0), old_filter_re: Vec.filled(pieces, 0.0), old_filter_im: Vec.filled(pieces, 0.0)
+    }
+    ApapSource.prepare(mut s, r.data, items[item])
+    r.sources.push(s)
+}
+
+/// What does not change while the item does not.
+pub fn ApapSource.prepare(mut s: ApapSource, d: ApapData, item: Item) {
+    s.speaker = .None
+    match item {
+        .Object { blocks, .. } => {
+            s.cursor = Cursor.new(blocks)
+            s.decorrelator = []
+        },
+        .Bed { metadata, .. } => {
+            let name = if metadata.labels.is_empty() { "" } else { short_label(metadata.labels[0]) }
+            let label = apap_label(name)
+            let placed: Option<ApapPlace> = if label != 0 { preset_place(d.preset, label) } else { .None }
+            if placed.is_some() {
+                s.speaker = placed
+            } else if name == "U+090" || name == "U-090" {
+                // The top sides of a 7.1.2 bed have no virtual loudspeaker: they are moved along like an object
+                let left = name == "U+090"
+                s.position = to_the_right(if left { 0.0 - APAP_TOP_SIDE.0 } else { APAP_TOP_SIDE.0 }, APAP_TOP_SIDE.1)
+                label = if left { APAP_LEFT_HEIGHT } else { APAP_RIGHT_HEIGHT }
+            } else {
+                let p = metadata.position
+                let polar = if p.cartesian { Vec3.of(p.a, p.b, p.c).cube_to_polar() } else { Polar { azimuth: p.a, elevation: p.b } }
+                s.position = direction(polar.azimuth, polar.elevation)
+            }
+            // The unit decorrelates the reverb sends of the bed, not those of objects
+            s.decorrelator = []
+            s.ring_time = 0
+            if d.room && d.decorrelation.delays.get_cloned_str("$label") is .Some(delays) {
+                for delay in delays {
+                    s.decorrelator.push(ApapAllPass { line: Vec.filled(delay, 0.0) })
+                    s.ring_time += DECORRELATOR_TRIPS * delay
+                }
+            }
+        },
+        .Hoa { .. } => {},
+    }
+}
+
+/// Take a change to an item's metadata into account. The sound moves to where it now is over the next block.
+pub fn ApapRenderer.changed(mut r: ApapRenderer, items: Vec<Item>, item: u64) {
+    for s in mut r.sources { if s.item == item { ApapSource.prepare(mut s, r.data, items[item]) } }
+}
+
+/// Render one block of the file's channels, those that are not active being silent (muted). The block starts at sample
+/// `start` of the file, which selects the metadata that applies. The head's orientation is that of the end of the block,
+/// and the sound moves there smoothly from that of the block before.
+pub fn ApapRenderer.process(mut r: ApapRenderer, items: Vec<Item>, input: Channels, start: u64, head: Rotation, mut output: Channels) {
+    let block = r.block
+    let bins = r.spectra.bins
+    let size = r.spectra.fft.size
+    let listener = head.normalized()
+    let begins = start.to_f64() / r.sample_rate
+    let ends = (start + block).to_f64() / r.sample_rate
+    r.spectra.head = (r.spectra.head + r.spectra.partitions - 1) % r.spectra.partitions
+    r.send.clear()
+    std.slice.fill(mut r.spectra.sum_re, 0.0)
+    std.slice.fill(mut r.spectra.sum_im, 0.0)
+
+    let any_steady = false
+    let any_fade = false
+    for s in mut r.sources {
+        let present = s.channel < input.count() && input.active[s.channel]
+        let sound = present && has_sound(input.of(s.channel))
+        let channel = if sound { s.channel } else { 0 }
+        if !ApapSource.remember(mut s, mut r.spectra, input.of(channel), sound) {
+            // Nothing of it is left to hear but what its decorrelator still holds
+            s.primed = false
+            ApapSource.send(mut s, r.data, input.of(channel), false, 0.0, 0.0, mut r.scratch, mut r.send)
+            continue
+        }
+        if s.primed {
+            s.before = s.now
+        } else {
+            // Nothing came before this block: it starts from what applies at its first sample
+            ApapSource.update(mut s, r.data, items, begins, listener)
+            if s.now.audible { ApapSource.build_filter(mut s, r.data, mut r.spectra) }
+            s.before = s.now
+            s.primed = true
+        }
+        // Each block moves to what applies at its end
+        ApapSource.update(mut s, r.data, items, ends, listener)
+        let new_filter = s.now.audible && !(s.has_filter && same_filter(s.filter, s.now))
+        if new_filter {
+            ApapSource.keep_filter(mut s)
+            ApapSource.build_filter(mut s, r.data, mut r.spectra)
+        }
+        if !new_filter && s.now.direct == s.before.direct && s.now.room == s.before.room && s.now.early == s.before.early {
+            if s.now.audible {
+                ApapSpectra.add(mut r.spectra, STEADY, s, false, s.now)
+                any_steady = true
+            }
+        } else {
+            if s.before.audible { ApapSpectra.add(mut r.spectra, FROM_OLD, s, new_filter, s.before) }
+            if s.now.audible { ApapSpectra.add(mut r.spectra, TO_NEW, s, false, s.now) }
+            any_fade = true
+        }
+        let from = s.before.room
+        let to = s.now.room
+        ApapSource.send(mut s, r.data, input.of(channel), sound, from, to, mut r.scratch, mut r.send)
+    }
+
+    r.late.process(r.send, mut r.reverb)
+    let step: f32 = 1.0 / block.to_f32()
+    for ear in 0..2u64 {
+        let at = ear * block
+        output.active[ear] = true
+        if any_steady {
+            // The start of the transform is wrapped around; its last block is the valid output
+            ApapSpectra.back(mut r.spectra, STEADY + ear)
+            let _ = std.slice.copy_from(mut output.samples[at..at + block], r.spectra.time.view_of()[size - block..size])
+        } else {
+            std.slice.fill(mut output.samples[at..at + block], 0.0)
+        }
+        if any_fade {
+            ApapSpectra.back(mut r.spectra, FROM_OLD + ear)
+            let _ = std.slice.copy_from(mut r.faded, r.spectra.time.view_of()[size - block..size])
+            ApapSpectra.back(mut r.spectra, TO_NEW + ear)
+            // A linear fade from what the sources were to what they are, complete on the last sample
+            for n in 0..block {
+                let old = r.faded[n]
+                output.samples[at + n] += old + (r.spectra.time[size - block + n] - old) * ((n + 1).to_f32() * step)
+            }
+        }
+        output.add(ear, r.reverb.of(ear), 1.0, 0.0)
+    }
+
+    for lfe in mut r.lfes {
+        let present = lfe.channel < input.count() && input.active[lfe.channel]
+        let sound = present && has_sound(input.of(lfe.channel))
+        let filtered = ApapLfe.low_pass(mut lfe, r.lfe_filter, r.lfe_gain, input.of(if sound { lfe.channel } else { 0 }), sound, mut r.scratch)
+        if lfe.delay.write(r.scratch, filtered) {
+            lfe.delay.read(mut r.scratch, r.latency.to_f64(), r.latency.to_f64())
+            output.add(0, r.scratch, 1.0, 0.0)
+            output.add(1, r.scratch, 1.0, 0.0)
+        }
+    }
+}
+
+/// Forget everything played, as needed before rendering from another position.
+pub fn ApapRenderer.reset(mut r: ApapRenderer) {
+    for s in mut r.sources {
+        std.slice.fill(mut s.window, 0.0)
+        std.slice.fill(mut s.active, false)
+        s.quiet = r.spectra.window_blocks
+        s.primed = false
+        s.has_filter = false
+        s.hint = .None
+        s.ringing = 0
+        for f in mut s.decorrelator {
+            std.slice.fill(mut f.line, 0.0)
+            f.at = 0
+        }
+    }
+    for lfe in mut r.lfes {
+        lfe.delay.reset()
+        lfe.first = 0.0
+        lfe.second = 0.0
+    }
+    r.late.reset()
+}
+
+/// Take in a block of a source. False when nothing of the source is left in the blocks the filters reach back to.
+pub fn ApapSource.remember(mut s: ApapSource, mut a: ApapSpectra, samples: [f32], sound: bool) -> bool {
+    let head = a.head
+    s.active[head] = sound || s.quiet + 1 < a.window_blocks
+    if sound || s.quiet < a.window_blocks {
+        let size = s.window.len()
+        std.slice.copy_within(mut s.window, 0, a.block, size - a.block)
+        if sound {
+            let _ = std.slice.copy_from(mut s.window[size - a.block..size], samples)
+            s.quiet = 0
+        } else {
+            std.slice.fill(mut s.window[size - a.block..size], 0.0)
+            s.quiet += 1
+        }
+        if s.active[head] {
+            let at = head * a.bins
+            a.fft.forward(s.window, mut s.history_re[at..at + a.bins], mut s.history_im[at..at + a.bins])
+        }
+    }
+    for active in s.active { if active { return true } }
+    false
+}
+
+/// What a source is rendered with at a time in seconds, for a head orientation, which becomes its state now.
+pub fn ApapSource.update(mut s: ApapSource, d: ApapData, items: Vec<Item>, time: f64, listener: Rotation) {
+    let gain = 1.0
+    let position = s.position
+    if items[s.item] is .Object { blocks, .. } {
+        let point = timeline_at(blocks, Cursor.seek(mut s.cursor, blocks, time), time)
+        if point.to is .Some(to) {
+            position = in_the_room(blocks[to].metadata)
+            gain = blocks[to].metadata.gain
+            if point.from is .Some(from) {
+                position = in_the_room(blocks[from].metadata).scaled(1.0 - point.mix).add(position.scaled(point.mix))
+                gain = blocks[from].metadata.gain * (1.0 - point.mix) + gain * point.mix
+            }
+        } else {
+            gain = 0.0
+        }
+    }
+    if gain == 0.0 {
+        s.now.audible = false
+        s.now.direct = 0.0
+        s.now.room = 0.0
+        return
+    }
+
+    let place = if s.speaker is .Some(speaker) { speaker } else {
+        let distance = position.norm()
+        let moved = ApapLayout.move_along(d.layout, if distance > 1e-6 { position.divided(distance) } else { FRONT })
+        moved.distance = distance
+        if distance < 1.0 {
+            // Closer than the loudspeakers, a sound takes on what applies to sounds at the head
+            moved.gain += (1.0 - distance) * (d.head.gain - moved.gain)
+            moved.direct_to_room += (1.0 - distance) * (d.head.direct_to_room - moved.direct_to_room)
+        }
+        moved
+    }
+    let direct = (REFERENCE_DISTANCE / place.distance.clamp(REFERENCE_DISTANCE, MAX_DISTANCE)).clamp(0.0, MAX_DISTANCE_GAIN)
+    let room = 0.0
+    if d.room {
+        // The blend shares the power between direct sound and room, weighted by the direct-to-room ratio
+        let ratio = 10.0f64.pow((d.direct_to_room + place.direct_to_room) / 20.0)
+        let norm = 1.0 / (ROOM_BLEND + ratio * ratio * (1.0 - ROOM_BLEND)).sqrt()
+        direct *= (1.0 - ROOM_BLEND).sqrt() * ratio * norm
+        room = ROOM_BLEND.sqrt() * norm
+    }
+    let turned = listener.rotate(place.direction)
+    let (corners, weights) = d.locate(turned, mut s.hint)
+    s.now = ApapState {
+        audible: true
+        direct: (gain * place.gain * direct * d.direct_norm).to_f32()
+        room: (gain * place.gain * room).to_f32()
+        early: if d.room { d.early_index(turned.x.atan2(turned.y) * (180.0 / std.f64.PI)) } else { 0 }
+        corners, weights: [weights[0].to_f32(), weights[1].to_f32(), weights[2].to_f32()]
+    }
+}
+
+/// Where a block of an object is, as a vector from the listener: the direction and distance that mean the same place, for
+/// positions in the Atmos cube.
+priv fn in_the_room(m: ObjectMetadata) -> Vec3 { (if m.cartesian { m.cube.cube_to_polar() } else { m.polar }).to_vector() }
+
+/// Make the filter in use the one before it.
+pub fn ApapSource.keep_filter(mut s: ApapSource) {
+    std.mem.swap(mut s.filter_re, mut s.old_filter_re)
+    std.mem.swap(mut s.filter_im, mut s.old_filter_im)
+}
+
+/// Make the head filter of a source's current direction: the filters of the three measured directions around it, blended.
+pub fn ApapSource.build_filter(mut s: ApapSource, d: ApapData, mut a: ApapSpectra) {
+    let length = d.kernel_length
+    let w = s.now.weights
+    for ear in 0..2u64 {
+        for p in 0..a.head_partitions {
+            let from = ear * length + p * a.block
+            let count = std.num.min(a.block, length - p * a.block)
+            let i = 2 * length * s.now.corners[0] + from
+            let j = 2 * length * s.now.corners[1] + from
+            let k = 2 * length * s.now.corners[2] + from
+            std.slice.fill(mut a.time, 0.0)
+            for n in 0..count { a.time[n] = w[0] * d.head_kernels[i + n] + w[1] * d.head_kernels[j + n] + w[2] * d.head_kernels[k + n] }
+            let at = (ear * a.head_partitions + p) * a.bins
+            a.fft.forward(a.time, mut s.filter_re[at..at + a.bins], mut s.filter_im[at..at + a.bins])
+        }
+    }
+    s.filter = s.now
+    s.has_filter = true
+}
+
+pub fn ApapSpectra.prepare_early(mut a: ApapSpectra, d: ApapData) {
+    let count = d.early_azimuths.len()
+    a.early_re = Vec.filled(count * 2 * a.early_partitions * a.bins, 0.0)
+    a.early_im = Vec.filled(count * 2 * a.early_partitions * a.bins, 0.0)
+    let delayed: Vec<f32> = Vec.filled(a.early_partitions * a.block, 0.0)
+    for i in 0..2 * count {
+        let _ = std.slice.copy_from(mut delayed[d.latency..d.latency + d.early_length], d.early.view_of()[i * d.early_length..(i + 1) * d.early_length])
+        for p in 0..a.early_partitions {
+            std.slice.fill(mut a.time, 0.0)
+            let _ = std.slice.copy_from(mut a.time[0..a.block], delayed.view_of()[p * a.block..(p + 1) * a.block])
+            let at = (i * a.early_partitions + p) * a.bins
+            a.fft.forward(a.time, mut a.early_re[at..at + a.bins], mut a.early_im[at..at + a.bins])
+        }
+    }
+}
+
+/// Add what a source gives both ears, direct sound and early room, to one of the sums of spectra: each piece of each filter
+/// applied to the source as it was that many blocks ago.
+pub fn ApapSpectra.add(mut a: ApapSpectra, sum: u64, s: ApapSource, old: bool, state: ApapState) {
+    let bins = a.bins
+    let filter_re = if old { s.old_filter_re.view_of() } else { s.filter_re.view_of() }
+    let filter_im = if old { s.old_filter_im.view_of() } else { s.filter_im.view_of() }
+    for ear in 0..2u64 {
+        let to = (sum + ear) * bins
+        for p in 0..a.head_partitions {
+            let slot = (a.head + p) % a.partitions
+            if !s.active[slot] { continue }
+            let x = slot * bins
+            let f = (ear * a.head_partitions + p) * bins
+            multiply_add_scaled(s.history_re.view_of()[x..x + bins], s.history_im.view_of()[x..x + bins], filter_re[f..f + bins], filter_im[f..f + bins], state.direct, mut a.sum_re[to..to + bins], mut a.sum_im[to..to + bins])
+        }
+        if state.room == 0.0 { continue }
+        for p in 0..a.early_partitions {
+            let slot = (a.head + p) % a.partitions
+            if !s.active[slot] { continue }
+            let x = slot * bins
+            let f = ((2 * state.early + ear) * a.early_partitions + p) * bins
+            multiply_add_scaled(s.history_re.view_of()[x..x + bins], s.history_im.view_of()[x..x + bins], a.early_re.view_of()[f..f + bins], a.early_im.view_of()[f..f + bins], state.room, mut a.sum_re[to..to + bins], mut a.sum_im[to..to + bins])
+        }
+    }
+}
+
+/// Transform a sum of spectra back into samples.
+pub fn ApapSpectra.back(mut a: ApapSpectra, sum: u64) {
+    let at = sum * a.bins
+    a.fft.inverse(a.sum_re.view_of()[at..at + a.bins], a.sum_im.view_of()[at..at + a.bins], mut a.time)
+}
+
+/// Send a block of a source to the late reverb, with a gain that moves over the block, through the source's decorrelator if
+/// it has one.
+pub fn ApapSource.send(mut s: ApapSource, d: ApapData, samples: [f32], sound: bool, before: f32, now: f32, mut scratch: [f32], mut bus: Channels) {
+    if !d.room { return }
+    let block = scratch.len()
+    let step = (now - before) / block.to_f32()
+    let sent = sound && (before != 0.0 || now != 0.0)
+    if s.decorrelator.is_empty() {
+        if sent { bus.add(0, samples, before + step, step) }
+        return
+    }
+    if !sent && s.ringing == 0 { return }
+    if sent {
+        for n in 0..block { scratch[n] = samples[n] * (before + step * (n + 1).to_f32()) }
+        s.ringing = s.ring_time
+    } else {
+        std.slice.fill(mut scratch, 0.0)
+        s.ringing = if s.ringing > block { s.ringing - block } else { 0 }
+    }
+    for f in mut s.decorrelator { ApapAllPass.process(mut f, mut scratch, d.decorrelation.coefficient.to_f32()) }
+    bus.add(0, scratch, 1.0, 0.0)
+}
+
+/// Low-pass a block of the LFE and bring it to its level. Answers whether there is anything to play.
+pub fn ApapLfe.low_pass(mut lfe: ApapLfe, filter: [f64; 4], gain: f32, samples: [f32], sound: bool, mut filtered: [f32]) -> bool {
+    if !sound && lfe.first.abs() + lfe.second.abs() < 1e-30 {
+        lfe.first = 0.0
+        lfe.second = 0.0
+        return false
+    }
+    for n in 0..filtered.len() {
+        let x = if sound { samples[n].to_f64() } else { 0.0 }
+        let y = filter[0] * x + lfe.first
+        lfe.first = filter[1] * x - filter[2] * y + lfe.second
+        lfe.second = filter[0] * x - filter[3] * y
+        filtered[n] = y.to_f32() * gain
+    }
+    true
+}

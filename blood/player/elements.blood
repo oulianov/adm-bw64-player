@@ -1,0 +1,235 @@
+// The metadata of the file as a tree: the file, its programmes, their contents, objects, packs and channels.
+namespace player
+
+/// Something of the file whose metadata can be looked at. The numbers are positions in the lists of `ear.Adm`.
+@derive(Copy, Eq, Show)
+pub enum Element {
+    File
+    Programme(u64)
+    Content(u64)
+    Object(u64)
+    Pack(u64)
+    Channel(u64)
+    Track(u64)
+}
+
+/// A line of the tree.
+pub struct TreeLine {
+    pub element: Element
+    pub depth: u64
+    pub kind: str
+    pub name: str
+    pub id: str
+    pub has_more: bool
+}
+
+/// Show an element. The one that is shown already is folded or unfolded.
+pub fn Model.show_element(mut m: Model, element: Element) {
+    let folded = true
+    let kept: Vec<Element> = []
+    for e in m.unfolded { if e == element { folded = false } else { kept.push(e) } }
+    if folded || m.element != element { kept.push(element) }
+    m.unfolded = kept
+    m.element = element
+}
+
+pub fn Model.is_unfolded(m: Model, element: Element) -> bool {
+    for e in m.unfolded { if e == element { return true } }
+    false
+}
+
+/// The lines of the tree that are not folded away.
+pub fn Model.tree(m: Model) -> Vec<TreeLine> {
+    let lines: Vec<TreeLine> = []
+    if m.scene.is_empty() { return lines }
+    let adm = m.scene[0].adm
+    lines.push(TreeLine { element: .File, depth: 0, kind: "File", name: m.info.name.clone(), id: "", has_more: false })
+    for i in 0..adm.programmes.len() { m.add(mut lines, .Programme(i), 0) }
+    // Files may leave out the programme, and even the content
+    if adm.programmes.is_empty() {
+        for i in 0..adm.contents.len() { m.add(mut lines, .Content(i), 0) }
+        if adm.contents.is_empty() { for i in 0..adm.objects.len() { m.add(mut lines, .Object(i), 0) } }
+    }
+    lines
+}
+
+priv fn line_of(kind: str, header: ear.AdmHeader) -> TreeLine { TreeLine { element: .File, depth: 0, kind: kind.clone(), name: header.name.clone(), id: header.id.clone(), has_more: false } }
+
+priv fn Model.add(m: Model, mut lines: Vec<TreeLine>, element: Element, depth: u64) {
+    let adm = m.scene[0].adm
+    let inside = adm_inside(adm, element)
+    let line = match element {
+        .File => return,
+        .Programme(i) => line_of("Programme", adm.programmes[i].header),
+        .Content(i) => line_of("Content", adm.contents[i].header),
+        .Object(i) => line_of("Object", adm.objects[i].header),
+        .Pack(i) => line_of("Pack", adm.packs[i].header),
+        .Channel(i) => line_of("Channel", adm.channels[i].header),
+        .Track(i) => line_of("Track", adm.tracks[i].header),
+    }
+    line.element = element
+    line.depth = depth
+    line.has_more = !inside.is_empty()
+    if element is .Track(i) {
+        // Tracks have no name of their own
+        let carries = if adm.tracks[i].channel is .Some(c) { adm.channels[c].header.name.clone() } else { "" }
+        line.name = if adm.tracks[i].number is .Some(n) { "$n $carries" } else { carries }
+    }
+    lines.push(move line)
+    // Objects may be in themselves in a broken file
+    if depth < 12 && m.is_unfolded(element) { for e in inside { m.add(mut lines, e, depth + 1) } }
+}
+
+/// The elements an element refers to.
+priv fn adm_inside(adm: ear.Adm, element: Element) -> Vec<Element> {
+    let found: Vec<Element> = []
+    match element {
+        .Programme(i) => for c in adm.programmes[i].contents { found.push(.Content(c)) },
+        .Content(i) => for o in adm.contents[i].objects { found.push(.Object(o)) },
+        .Object(i) => {
+            for o in adm.objects[i].objects { found.push(.Object(o)) }
+            for p in adm.objects[i].packs { found.push(.Pack(p)) }
+            for t in adm.objects[i].tracks { if t is .Some(track) { found.push(.Track(track)) } }
+        },
+        .Pack(i) => {
+            for p in adm.packs[i].packs { found.push(.Pack(p)) }
+            for c in adm.packs[i].channels { found.push(.Channel(c)) }
+        },
+        _ => {},
+    }
+    found
+}
+
+/// What there is to say about an element: names and values.
+pub fn Model.facts(m: Model, element: Element) -> Vec<(str, str)> {
+    let facts: Vec<(str, str)> = []
+    if m.scene.is_empty() { return facts }
+    let adm = m.scene[0].adm
+    match element {
+        .File => {
+            let i = m.info
+            facts.push(("Format", i.container.clone()))
+            facts.push(("Samples", if i.is_float { "${i.bits}-bit float" } else { "${i.bits}-bit" }))
+            facts.push(("Sample rate", "${i.sample_rate} Hz"))
+            facts.push(("Channels", "${i.channels}"))
+            facts.push(("Length", clock(i.length.to_f64() / i.sample_rate.to_f64())))
+            if adm.tracks.is_empty() {
+                facts.push(("ADM metadata", "None"))
+            } else {
+                let objects: u64 = 0
+                let beds: u64 = 0
+                for item in m.scene[0].items { match item { .Object { .. } => objects += 1, .Bed { .. } => beds += 1, _ => {} } }
+                facts.push(("Moving or fixed objects", "$objects"))
+                facts.push(("Bed channels", "$beds"))
+            }
+        },
+        .Programme(i) => facts.push(("Contents", "${adm.programmes[i].contents.len()}")),
+        .Content(i) => facts.push(("Objects", "${adm.contents[i].objects.len()}")),
+        .Object(i) => {
+            let o = adm.objects[i]
+            if o.start is .Some(t) { facts.push(("Start", clock(t))) }
+            if o.duration is .Some(t) { facts.push(("Duration", clock(t))) }
+            facts.push(("Gain", decibels(o.gain)))
+            if o.mute { facts.push(("Mute", "Yes")) }
+        },
+        .Pack(i) => {
+            facts.push(("Type", type_name(adm.packs[i].kind)))
+            if adm.packs[i].header.common { facts.push(("Defined in", "BS.2094 common definitions")) }
+        },
+        .Channel(i) => {
+            let c = adm.channels[i]
+            facts.push(("Type", type_name(c.kind)))
+            if c.header.common { facts.push(("Defined in", "BS.2094 common definitions")) }
+            if c.kind == .Objects { facts.push(("Blocks", "${c.blocks.len()}")) }
+            if c.kind == .DirectSpeakers && c.speaker.labels.len() > 0 { facts.push(("Loudspeaker", c.speaker.labels[0].clone())) }
+            if c.order is .Some(order) { facts.push(("Order and degree", "$order, ${c.degree ?? 0}")) }
+        },
+        .Track(i) => {
+            if adm.tracks[i].number is .Some(n) { facts.push(("Channel of the file", "$n")) }
+            if adm.tracks[i].channel is .Some(c) { facts.push(("Carries", adm.channels[c].header.name.clone())) }
+        },
+    }
+    facts
+}
+
+pub fn type_name(t: ear.AdmType) -> str {
+    match t {
+        .DirectSpeakers => "Loudspeakers",
+        .Matrix => "Matrix",
+        .Objects => "Objects",
+        .Hoa => "Ambisonics",
+        .Binaural => "Binaural",
+    }
+}
+
+/// Lines of XML shown at a time.
+pub const XML_LINES: u64 = 90
+/// Characters in a line of it.
+pub const XML_WIDTH: u64 = 45
+
+/// The XML of an element, as far as it is shown. Empty when it is not in the file itself.
+pub fn Model.xml_of(m: Model, element: Element) -> Vec<str> {
+    let lines: Vec<str> = []
+    if m.scene.is_empty() { return lines }
+    let adm = m.scene[0].adm
+    let node = match element {
+        .File => return lines,
+        .Programme(i) => adm.programmes[i].header.node,
+        .Content(i) => adm.contents[i].header.node,
+        .Object(i) => adm.objects[i].header.node,
+        .Pack(i) => adm.packs[i].header.node,
+        .Channel(i) => adm.channels[i].header.node,
+        .Track(i) => adm.tracks[i].header.node,
+    }
+    if node == ear.NO_NODE { return lines }
+    let (start, _, _, end) = adm.xml.span(node)
+    let text = adm.xml.text.view_of()[start..end]
+    // Lines keep their indentation relative to the last one, which closes the element
+    let at: u64 = 0
+    let indent: u64 = 0
+    let last = text.len()
+    while last > 0 && text[last - 1] != 10 { last -= 1 }
+    while last + indent < text.len() && (text[last + indent] == 32 || text[last + indent] == 9) { indent += 1 }
+    while at < text.len() && lines.len() < XML_LINES {
+        let to = at
+        while to < text.len() && text[to] != 10 { to += 1 }
+        let from = at
+        if at > 0 { while from < to && from < at + indent && (text[from] == 32 || text[from] == 9) { from += 1 } }
+        let stop = if to > from && text[to - 1] == 13 { to - 1 } else { to }
+        // Long lines go on below, further in
+        let begin = from
+        let inner: u64 = 0
+        while from + inner < stop && text[from + inner] == 32 { inner += 1 }
+        while begin < stop {
+            let room = if begin == from { XML_WIDTH } else { XML_WIDTH - inner - 4 }
+            let end = std.num.min(begin + room, stop)
+            if end < stop {
+                let space = end
+                while space > begin + inner && text[space] != 32 { space -= 1 }
+                if space > begin + inner { end = space }
+            }
+            let part = std.text.from_utf8_lossy(text[begin..end])
+            lines.push(if begin == from { part } else { "${" ".repeat(inner + 4)}$part" })
+            begin = end
+            while begin < stop && text[begin] == 32 { begin += 1 }
+        }
+        at = to + 1
+    }
+    if at < text.len() { lines.push("${(text.len() - at) / 1024 + 1} KB more") }
+    lines
+}
+
+/// A time as minutes and seconds.
+pub fn clock(seconds: f64) -> str {
+    let s = seconds.max(0.0).floor().to_u64()
+    let minutes = s / 60
+    let rest = s % 60
+    if rest < 10 { "$minutes:0$rest" } else { "$minutes:$rest" }
+}
+
+pub fn decibels(gain: f64) -> str {
+    if gain <= 0.0 { return "Silent" }
+    let db = 20.0 * gain.log10()
+    let sign = if db >= 0.05 { "+" } else { "" }
+    "$sign${std.text.fmt_f64_fixed(if db.abs() < 0.05 { 0.0 } else { db }, 1)} dB"
+}

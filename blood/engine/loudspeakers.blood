@@ -1,0 +1,187 @@
+// Port of the EAR Production Suite's loudspeaker monitoring: monitoring_audio_processor.cpp and the gain matrices of
+// scene_gains_calculator.cpp (used by monitoring_backend.cpp), with libear's dsp/gain_interpolator.hpp and
+// dsp/delay_buffer.hpp.
+namespace ear
+
+priv struct SpeakerSource {
+    item: u64
+    channel: u64
+    track: ObjectTrack
+    /// Gains of a bed or HOA channel, which never change
+    raw: Vec<f64>
+    raw_valid: bool = false
+    direct: Vec<f32>
+    previous_direct: Vec<f32>
+    diffuse: Vec<f32>
+    previous_diffuse: Vec<f32>
+}
+
+/// Renders to a loudspeaker layout the way the EAR does: every channel of the file is given gains to the loudspeakers,
+/// and objects also diffuse gains, whose mix goes through one decorrelation filter per loudspeaker. The output channels
+/// are those of the layout, in its order.
+pub struct LoudspeakerRenderer {
+    priv block: u64
+    priv sample_rate: f64
+    priv outputs: u64
+    /// How many samples later a sound comes out than it went in.
+    pub latency: u64
+    priv objects: ObjectGains
+    priv beds: BedGains
+    priv sources: Vec<SpeakerSource>
+    priv direct_bus: Channels
+    priv diffuse_bus: Channels
+    priv delays: Vec<DelayLine>
+    priv decorrelators: FilterMatrix
+    priv decorrelated: Channels
+    priv fresh: bool = true
+    priv scratch: Vec<f32>
+}
+
+/// Prepare to render items of a file to a layout. The items are given to `process` again for every block. The design is
+/// that of `HoaGains.new`, only used for files with ambisonics.
+pub fn LoudspeakerRenderer.new(layout: Layout, items: Vec<Item>, design: [u8], block: u64, sample_rate: u64) -> LoudspeakerRenderer fails { Error } {
+    let outputs = layout.len()
+    let sources: Vec<SpeakerSource> = []
+    let hoa: Option<HoaGains> = .None
+    for i in 0..items.len() {
+        match items[i] {
+            .Object { channel, blocks } => sources.push(SpeakerSource.new(i, channel, blocks, outputs)),
+            .Bed { channel, .. } => sources.push(SpeakerSource.new(i, channel, [], outputs)),
+            .Hoa { channels, metadata } => {
+                // Designing the decoder takes a while, and few files need it
+                if hoa is .None { hoa = .Some(HoaGains.new(layout, design)?) }
+                if hoa is .Some(calculator) {
+                    if channels.len() != metadata.orders.len() { fail Error.UnsupportedMetadata }
+                    let decoder = calculator.calculate(metadata)?
+                    for c in 0..channels.len() {
+                        let source = SpeakerSource.new(i, channels[c], [], outputs)
+                        for o in 0..outputs { source.raw[o] = decoder[o * channels.len() + c] }
+                        source.raw_valid = true
+                        sources.push(source)
+                    }
+                }
+            },
+        }
+    }
+    let decorrelators = FilterMatrix.new(outputs, outputs, block, DECORRELATOR_LENGTH)
+    let each: Vec<u64> = []
+    let taps: Vec<f32> = []
+    let delays: Vec<DelayLine> = []
+    let filters = layout_decorrelators(layout)
+    for o in 0..outputs {
+        each.push(o)
+        for tap in filters[o] { taps.push(tap) }
+        delays.push(DelayLine.new(block, DECORRELATOR_DELAY))
+    }
+    decorrelators.set_routes(each, each, taps, false)
+    LoudspeakerRenderer {
+        block, sample_rate: sample_rate.to_f64(), outputs, latency: DECORRELATOR_DELAY
+        objects: ObjectGains.new(layout)?, beds: BedGains.new(layout)?, sources
+        direct_bus: Channels.new(outputs, block), diffuse_bus: Channels.new(outputs, block), delays
+        decorrelators, decorrelated: Channels.new(outputs, block), scratch: Vec.filled(block, 0.0)
+    }
+}
+
+pub fn SpeakerSource.new(item: u64, channel: u64, blocks: Vec<Block>, outputs: u64) -> SpeakerSource {
+    SpeakerSource {
+        item, channel, track: ObjectTrack.new(blocks, outputs), raw: Vec.filled(outputs, 0.0)
+        direct: Vec.filled(outputs, 0.0), previous_direct: Vec.filled(outputs, 0.0)
+        diffuse: Vec.filled(outputs, 0.0), previous_diffuse: Vec.filled(outputs, 0.0)
+    }
+}
+
+/// Take a change to an item's metadata into account. The sound moves to where it now is over the next block.
+pub fn LoudspeakerRenderer.changed(mut r: LoudspeakerRenderer, items: Vec<Item>, item: u64) {
+    for s in mut r.sources {
+        if s.item != item { continue }
+        match items[item] {
+            .Object { blocks, .. } => ObjectTrack.invalidate(mut s.track, blocks),
+            .Bed { .. } => { s.raw_valid = false },
+            .Hoa { .. } => {},
+        }
+    }
+}
+
+/// Render one block of the file's channels, those that are not active being silent (muted). The block starts at sample
+/// `start` of the file, which selects the metadata that applies.
+pub fn LoudspeakerRenderer.process(mut r: LoudspeakerRenderer, items: Vec<Item>, input: Channels, start: u64, mut output: Channels) fails { Error } {
+    if r.fresh {
+        // Nothing came before this block: its gains start where they are at its first sample
+        r.control(items, start.to_f64() / r.sample_rate)?
+        r.advance()
+        r.fresh = false
+    }
+    r.control(items, (start + r.block).to_f64() / r.sample_rate)?
+
+    r.direct_bus.clear()
+    r.diffuse_bus.clear()
+    let ramp: f32 = 1.0 / r.block.to_f32()
+    for s in r.sources {
+        if s.channel >= input.count() || !input.active[s.channel] { continue }
+        let samples = input.of(s.channel)
+        for o in 0..r.outputs {
+            let from = s.previous_direct[o]
+            let to = s.direct[o]
+            if from != 0.0 || to != 0.0 { r.direct_bus.add(o, samples, from, (to - from) * ramp) }
+            from = s.previous_diffuse[o]
+            to = s.diffuse[o]
+            if from != 0.0 || to != 0.0 { r.diffuse_bus.add(o, samples, from, (to - from) * ramp) }
+        }
+    }
+
+    // The direct sound waits for as long as the decorrelation filters delay the diffuse sound
+    r.decorrelators.process(r.diffuse_bus, mut r.decorrelated)
+    output.clear()
+    let wait = DECORRELATOR_DELAY.to_f64()
+    for o in 0..r.outputs {
+        if r.delays[o].write(r.direct_bus.of(o), r.direct_bus.active[o]) {
+            r.delays[o].read(mut r.scratch, wait, wait)
+            output.add(o, r.scratch, 1.0, 0.0)
+        }
+        output.add(o, r.decorrelated.of(o), 1.0, 0.0)
+    }
+    r.advance()
+}
+
+/// Forget everything played, as needed before rendering from another position.
+pub fn LoudspeakerRenderer.reset(mut r: LoudspeakerRenderer) {
+    r.fresh = true
+    r.decorrelators.reset()
+    for d in mut r.delays { d.reset() }
+}
+
+/// Compute the gains at a time in seconds.
+pub fn LoudspeakerRenderer.control(mut r: LoudspeakerRenderer, items: Vec<Item>, time: f64) fails { Error } {
+    let n = r.outputs
+    for s in mut r.sources {
+        let direct: [f64; 48] = [0.0; 48]
+        let diffuse: [f64; 48] = [0.0; 48]
+        match items[s.item] {
+            .Object { blocks, .. } => ObjectTrack.at(mut s.track, r.objects, NO_ROTATION, blocks, time, mut direct[0..n], mut diffuse[0..n])?,
+            .Bed { metadata, .. } => {
+                if !s.raw_valid {
+                    r.beds.calculate(metadata, mut s.raw)?
+                    s.raw_valid = true
+                }
+                let _ = std.slice.copy_from(mut direct[0..n], s.raw)
+            },
+            .Hoa { .. } => {
+                let _ = std.slice.copy_from(mut direct[0..n], s.raw)
+            },
+        }
+        for o in 0..n {
+            s.direct[o] = direct[o].to_f32()
+            s.diffuse[o] = diffuse[o].to_f32()
+        }
+    }
+}
+
+/// Make the gains just computed those of the previous block.
+pub fn LoudspeakerRenderer.advance(mut r: LoudspeakerRenderer) {
+    for s in mut r.sources { s.advance() }
+}
+
+pub fn SpeakerSource.advance(mut s: SpeakerSource) {
+    std.mem.swap(mut s.direct, mut s.previous_direct)
+    std.mem.swap(mut s.diffuse, mut s.previous_diffuse)
+}

@@ -1,0 +1,148 @@
+/// Command line of the player:
+///   adm-render in.wav out [--to 7.1.4] [--as adm|wave24|float|flac|raw] [--start s] [--length s] [--yaw degrees]
+///              [--mode bear|dodo|apap] [--place item,x,y,z] [--shift item,x,y,z]
+/// `raw` writes bare 32-bit float samples, and is the only one that takes a start and a length. `--place` puts an item of
+/// the scene, counted from 0, at a place in the room, and `--shift` moves it by a distance.
+/// An input called `demo` is the piece the player opens with.
+/// The data files are looked for in the folder named by ADM_PLAYER_DATA, and the filters of the Dodo and Apap render modes
+/// in the one named by ADM_PLAYER_FILTERS.
+namespace cli_player
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run()?
+            0
+        } catch {
+            ear.AdmError.Invalid { message } | ear.AdmError.Unsupported { message } => failed(message),
+            _ => failed("${std.os.args()[0]} or the output could not be opened."),
+        }
+    }
+}
+
+priv fn failed(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    1
+}
+
+priv fn read_data(folder: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { ear.AdmError } {
+    std.sys.Fs.read("$folder/$name") catch { _ => fail ear.AdmError.Invalid { message: "$folder/$name is missing." } }
+}
+
+priv struct Options {
+    output: str = "Binaural"
+    format: str = "wave24"
+    start: f64 = 0.0
+    length: f64 = 1e9
+    yaw: f64 = 0.0
+    mode: ear.RenderMode = ear.RenderMode.Bear
+    edits: Vec<(u64, ear.Edit)> = []
+}
+
+priv fn number(text: str) -> f64 fails { ear.AdmError } { std.num.parse_f64(text) catch { _ => fail ear.AdmError.Invalid { message: "$text is not a number." } } }
+
+priv fn parse(args: Vec<str>) -> Options fails { ear.AdmError } {
+    let o = Options {}
+    let i: u64 = 2
+    while i + 1 < args.len() {
+        let value = args[i + 1].clone()
+        match args[i] {
+            "--to" => o.output = value,
+            "--as" => o.format = value,
+            "--start" => o.start = number(value)?,
+            "--length" => o.length = number(value)?,
+            "--yaw" => o.yaw = number(value)?,
+            "--mode" => o.mode = match value {
+                "bear" => ear.RenderMode.Bear,
+                "dodo" => ear.RenderMode.Dodo,
+                "apap" => ear.RenderMode.Apap,
+                _ => fail ear.AdmError.Invalid { message: "There is no render mode $value." },
+            },
+            "--place" | "--shift" => {
+                let parts = value.split(",")
+                if parts.len() != 4 { fail ear.AdmError.Invalid { message: "${args[i]} needs an item, x, y and z." } }
+                let position = ear.Vec3.of(number(parts[1])?, number(parts[2])?, number(parts[3])?)
+                o.edits.push((number(parts[0])?.to_u64(), ear.Edit { position: .Some(position), keep_movement: args[i] == "--shift" }))
+            },
+            _ => fail ear.AdmError.Invalid { message: "There is no option ${args[i]}." },
+        }
+        i += 2
+    }
+    o
+}
+
+priv fn run() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { ear.AdmError, media.core.Error } {
+    let args = std.os.args()
+    if args.len() < 2 { fail ear.AdmError.Invalid { message: "usage: adm-render in.wav out [--to 7.1.4] [--as adm|wave24|float|flac|raw] [--start s] [--length s] [--yaw degrees] [--mode bear|dodo|apap] [--place item,x,y,z] [--shift item,x,y,z]" } }
+    let options = parse(args)?
+    let folder = std.sys.Env.var("ADM_PLAYER_DATA") ?? "data"
+    let data = ear.EngineData {
+        common_definitions: read_data(folder, "2094_common_definitions.xml")?
+        design: read_data(folder, "Design_5200_100_random.dat")?
+        bear: read_data(folder, "default_small.tf")?
+    }
+    if std.sys.Env.var("ADM_PLAYER_FILTERS") is .Some(filters) {
+        for name in ear.FILTER_FILES { data.filters.push(ear.FilterFile { name: name.clone(), contents: read_data(filters, name)? }) }
+    }
+    let .Some(output) = ear.Output.named(options.output) else { fail ear.AdmError.Invalid { message: "There is no output ${options.output}." } }
+    if args[0] == "demo" {
+        let song = demo.Song.new(data.common_definitions)?
+        provide { media.io.Source = demo.Source.Song(song, 0), media.io.Sink = media.io.fs.Sink.File(args[1], .None) } { render(data, output, options)? }
+    } else {
+        provide { media.io.Source = media.io.fs.Source.File(args[0]), media.io.Sink = media.io.fs.Sink.File(args[1], .None) } { render(data, output, options)? }
+    }
+}
+
+priv fn render(data: ear.EngineData, output: ear.Output, options: Options) needs { media.io.Source, media.io.Sink, std.sys.Stdio, std.sys.Clock } fails { ear.AdmError, media.core.Error } {
+    let session = ear.Session.open(data, output, options.mode)?
+    if session.notice != "" { std.sys.Stdio.eprintln(session.notice) }
+    session.head = ear.Rotation.of_head(options.yaw, 0.0)
+    for (item, edit) in options.edits {
+        if item >= session.items.len() { fail ear.AdmError.Invalid { message: "The scene has ${session.items.len()} items." } }
+        session.edit(item, edit)
+    }
+    let started = std.sys.Clock.now()
+    let seconds = session.file.length.to_f64() / session.file.sample_rate.to_f64()
+    if options.format == "raw" {
+        seconds = write_raw(mut session, options)?
+        std.sys.Stdio.eprintln("${session.output.name}: ${speed(seconds, started)}")
+        return
+    }
+    let format = match options.format {
+        "adm" => ear.ExportFormat.Adm,
+        "wave24" => ear.ExportFormat.Wave24,
+        "float" => ear.ExportFormat.WaveFloat,
+        "flac" => ear.ExportFormat.Flac,
+        _ => fail ear.AdmError.Invalid { message: "There is no format ${options.format}." },
+    }
+    let export = ear.Export.start(session, format)?
+    while export.step()? {}
+    std.sys.Stdio.eprintln(speed(seconds, started))
+    if export.loudness() is .Some(loudness) { std.sys.Stdio.eprintln("${std.text.fmt_f64_fixed(loudness, 1)} LUFS, true peak ${std.text.fmt_f64_fixed(export.true_peak() ?? 0.0, 1)} dBTP") }
+    if export.clipped > 0 { std.sys.Stdio.eprintln("${export.clipped} samples were too loud for 24 bits") }
+}
+
+priv fn speed(seconds: f64, started: u64) -> str needs { std.sys.Clock } {
+    let spent = (std.sys.Clock.now() - started).to_f64() / 1e9
+    "${std.text.fmt_f64_fixed(seconds, 2)} seconds of audio in ${std.text.fmt_f64_fixed(spent, 2)}, ${std.text.fmt_f64_fixed(seconds / spent, 0)} times real time"
+}
+
+priv fn write_raw(mut session: ear.Session, options: Options) -> f64 needs { media.io.Source, media.io.Sink } fails { ear.AdmError, media.core.Error } {
+    let rate = session.file.sample_rate.to_f64()
+    session.seek((options.start * rate).round().to_u64())
+    let left = (options.length * rate).round().to_u64()
+    let channels = session.channels()
+    let block: Vec<f32> = Vec.filled(ear.RENDER_BLOCK * channels, 0.0)
+    let total: u64 = 0
+    while left > 0 {
+        let got = std.num.min(session.read(mut block)?, left)
+        if got == 0 { break }
+        let bytes = std.bytes.Bytes.with_capacity(got * channels * 4)
+        for i in 0..got * channels { bytes.push_u32_le(std.f32.to_bits(block[i])) }
+        media.io.Sink.write_all(bytes.view_of())?
+        left -= got
+        total += got
+    }
+    media.io.Sink.flush()?
+    total.to_f64() / rate
+}

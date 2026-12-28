@@ -1,0 +1,223 @@
+// Port of the C# player's DodoFilterbank.cs: a 64-band complex QMF with 64 new samples per time slot, whose three lowest
+// bands are split further into 8, 4 and 4 sub-bands by short filters.
+namespace ear
+
+/// Samples of a time slot.
+priv const DODO_HOP: u64 = 64
+priv const QMF_BANDS: u64 = 64
+priv const QMF_WINDOW: u64 = 640
+priv const HYBRID_TAPS: u64 = 13
+/// Slots the split takes.
+priv const HYBRID_DELAY: u64 = 6
+/// Sub-bands the lowest QMF bands are split into, and how many are split.
+priv const HYBRID_BANDS: u64 = 16
+priv const SPLIT_BANDS: u64 = 3
+
+/// Delay in samples of a signal that is analysed and synthesised again: the QMF pair, and the hybrid filters.
+priv const FILTERBANK_LATENCY: u64 = 961
+
+/// What the analysis and synthesis sides of the filterbank share.
+priv struct Filterbank {
+    /// The window, indexed from the newest sample of the history
+    window: Vec<f32>
+    analysis_pre_cos: Vec<f32> = []
+    analysis_pre_sin: Vec<f32> = []
+    analysis_post_cos: Vec<f32> = []
+    analysis_post_sin: Vec<f32> = []
+    synthesis_pre_cos: Vec<f32> = []
+    synthesis_pre_sin: Vec<f32> = []
+    synthesis_post_cos: Vec<f32> = []
+    synthesis_post_sin: Vec<f32> = []
+    /// Where each of the sub-bands comes from, and its 13 complex taps
+    split: Vec<DodoHybridBand>
+    split_cos: Vec<f32> = []
+    split_sin: Vec<f32> = []
+    /// Its complex transform of 128 values is what is used of it
+    fft: RealFft
+    fold: Vec<f32>
+}
+
+pub fn Filterbank.new(filters: DodoFilters) -> Filterbank {
+    let pi = std.f64.PI
+    let window: Vec<f32> = []
+    for n in 0..QMF_WINDOW { window.push(filters.qmf_prototype[QMF_WINDOW - 1 - n]) }
+    let b = Filterbank { window, split: filters.hybrid_bands.clone(), fft: RealFft.new(256), fold: Vec.filled(128, 0.0) }
+    let bands = QMF_BANDS.to_f64()
+    for n in 0..128u64 {
+        let turn = pi * n.to_f64() / 128.0
+        b.analysis_pre_cos.push(turn.cos().to_f32())
+        b.analysis_pre_sin.push(turn.sin().to_f32())
+        // The scale of the synthesis is put here
+        let after = pi * (2.0 * n.to_f64() - 255.0) / 256.0
+        b.synthesis_post_cos.push((after.cos() / bands).to_f32())
+        b.synthesis_post_sin.push((after.sin() / bands).to_f32())
+    }
+    for k in 0..QMF_BANDS {
+        let after = 0.0 - pi * (k.to_f64() + 0.5) / 128.0
+        b.analysis_post_cos.push(after.cos().to_f32())
+        b.analysis_post_sin.push(after.sin().to_f32())
+        let before = 0.0 - pi * 255.0 * k.to_f64() / 128.0
+        b.synthesis_pre_cos.push(before.cos().to_f32())
+        b.synthesis_pre_sin.push(before.sin().to_f32())
+    }
+    for band in filters.hybrid_bands {
+        let count = if band.qmf_band == 0 { 8.0 } else { 4.0 }
+        for n in 0..HYBRID_TAPS {
+            let tap = if band.qmf_band == 0 { filters.hybrid8[n] } else { filters.hybrid4[n] }
+            let turn = 2.0 * pi * (band.sub_band.to_f64() + 0.5) * (n.to_f64() - HYBRID_DELAY.to_f64()) / count
+            b.split_cos.push((tap.to_f64() * turn.cos()).to_f32())
+            b.split_sin.push((tap.to_f64() * turn.sin()).to_f32())
+        }
+    }
+    b
+}
+
+/// Splits one channel into the bands of the filterbank, one time slot at a time.
+priv struct FilterbankAnalysis {
+    /// The newest sample first
+    history: Vec<f32>
+    /// The last 13 slots of the three lowest QMF bands, the newest first
+    low_re: Vec<f32>
+    low_im: Vec<f32>
+    /// The other QMF bands wait as long as the split takes
+    delay_re: Vec<f32>
+    delay_im: Vec<f32>
+    delay_at: u64 = 0
+    /// Slots of silence received in a row, up to those it takes for everything to have left
+    quiet: u64 = 23
+}
+
+pub fn FilterbankAnalysis.new() -> FilterbankAnalysis {
+    FilterbankAnalysis {
+        history: Vec.filled(QMF_WINDOW, 0.0)
+        low_re: Vec.filled(SPLIT_BANDS * HYBRID_TAPS, 0.0), low_im: Vec.filled(SPLIT_BANDS * HYBRID_TAPS, 0.0)
+        delay_re: Vec.filled(HYBRID_DELAY * QMF_BANDS, 0.0), delay_im: Vec.filled(HYBRID_DELAY * QMF_BANDS, 0.0)
+    }
+}
+
+/// Whether nothing but silence is left inside, so that slots of silence need not be processed.
+pub fn FilterbankAnalysis.is_empty(a: FilterbankAnalysis) -> bool { a.quiet >= QMF_WINDOW / DODO_HOP + HYBRID_TAPS }
+
+pub fn FilterbankAnalysis.reset(mut a: FilterbankAnalysis) {
+    std.slice.fill(mut a.history, 0.0)
+    std.slice.fill(mut a.low_re, 0.0)
+    std.slice.fill(mut a.low_im, 0.0)
+    std.slice.fill(mut a.delay_re, 0.0)
+    std.slice.fill(mut a.delay_im, 0.0)
+    a.quiet = QMF_WINDOW / DODO_HOP + HYBRID_TAPS
+}
+
+/// Take 64 new samples, or silence when there is no `sound`, and give the bands of this slot.
+pub fn FilterbankAnalysis.process(mut a: FilterbankAnalysis, mut b: Filterbank, input: [f32], sound: bool, mut bands: [f32]) {
+    std.slice.copy_within(mut a.history, DODO_HOP, 0, QMF_WINDOW - DODO_HOP)
+    if sound {
+        for i in 0..DODO_HOP { a.history[DODO_HOP - 1 - i] = input[i] }
+        a.quiet = 0
+    } else {
+        std.slice.fill(mut a.history[0..DODO_HOP], 0.0)
+        a.quiet = std.num.min(a.quiet + 1, QMF_WINDOW / DODO_HOP + HYBRID_TAPS)
+    }
+
+    // The windowed history folded to 128 values, then one complex turn per band. The transform turns the other way than
+    // the one of the FFT, which the real and imaginary parts trading places makes up for.
+    let h = a.history.view_of()
+    let w = b.window.view_of()
+    let n: u64 = 0
+    while n < 128 {
+        let sum = std.simd.f32x4.load_slice(h, n) * std.simd.f32x4.load_slice(w, n)
+        for part in 1..5u64 { sum = sum + std.simd.f32x4.load_slice(h, n + part * 128) * std.simd.f32x4.load_slice(w, n + part * 128) }
+        std.simd.f32x4.store_slice(sum, mut b.fold, n)
+        n += 4
+    }
+    for i in 0..128u64 {
+        let to = b.fft.reversed[i]
+        b.fft.im[to] = b.fold[i] * b.analysis_pre_cos[i]
+        b.fft.re[to] = b.fold[i] * b.analysis_pre_sin[i]
+    }
+    b.fft.transform()
+
+    for band in 0..SPLIT_BANDS {
+        let at = band * HYBRID_TAPS
+        std.slice.copy_within(mut a.low_re, at + 1, at, HYBRID_TAPS - 1)
+        std.slice.copy_within(mut a.low_im, at + 1, at, HYBRID_TAPS - 1)
+        let (re, im) = (b.fft.im[band], b.fft.re[band])
+        let (cos, sin) = (b.analysis_post_cos[band], b.analysis_post_sin[band])
+        a.low_re[at] = re * cos - im * sin
+        a.low_im[at] = re * sin + im * cos
+    }
+    for i in 0..HYBRID_BANDS {
+        let low = b.split[i].qmf_band * HYBRID_TAPS
+        let taps = i * HYBRID_TAPS
+        let sum_re: f32 = 0.0
+        let sum_im: f32 = 0.0
+        for k in 0..HYBRID_TAPS {
+            let (re, im) = (a.low_re[low + k], a.low_im[low + k])
+            let (cos, sin) = (b.split_cos[taps + k], b.split_sin[taps + k])
+            sum_re += re * cos - im * sin
+            sum_im += re * sin + im * cos
+        }
+        bands[i] = sum_re
+        bands[DODO_WIDTH + i] = if b.split[i].conjugated { 0.0 - sum_im } else { sum_im }
+    }
+
+    let delayed = a.delay_at * QMF_BANDS
+    let first = HYBRID_BANDS - SPLIT_BANDS
+    for k in SPLIT_BANDS..QMF_BANDS {
+        bands[first + k] = a.delay_re[delayed + k]
+        bands[DODO_WIDTH + first + k] = a.delay_im[delayed + k]
+        let (re, im) = (b.fft.im[k], b.fft.re[k])
+        let (cos, sin) = (b.analysis_post_cos[k], b.analysis_post_sin[k])
+        a.delay_re[delayed + k] = re * cos - im * sin
+        a.delay_im[delayed + k] = re * sin + im * cos
+    }
+    a.delay_at = (a.delay_at + 1) % HYBRID_DELAY
+}
+
+/// Makes the samples of one output channel from its bands, one time slot at a time.
+priv struct FilterbankSynthesis { state: Vec<f32> }
+
+pub fn FilterbankSynthesis.new() -> FilterbankSynthesis { FilterbankSynthesis { state: Vec.filled(1280, 0.0) } }
+
+/// Turn the bands of a slot into 64 samples.
+pub fn FilterbankSynthesis.process(mut s: FilterbankSynthesis, mut b: Filterbank, bands: [f32], mut output: [f32]) {
+    // The sub-bands add up to their QMF band
+    let low_re: [f32; 3] = [0.0; 3]
+    let low_im: [f32; 3] = [0.0; 3]
+    for i in 0..HYBRID_BANDS {
+        let band = b.split[i].qmf_band
+        low_re[band] += bands[i]
+        low_im[band] += if b.split[i].conjugated { 0.0 - bands[DODO_WIDTH + i] } else { bands[DODO_WIDTH + i] }
+    }
+    std.slice.fill(mut b.fft.re, 0.0)
+    std.slice.fill(mut b.fft.im, 0.0)
+    let first = HYBRID_BANDS - SPLIT_BANDS
+    for k in 0..QMF_BANDS {
+        let re = if k < SPLIT_BANDS { low_re[k] } else { bands[first + k] }
+        let im = if k < SPLIT_BANDS { low_im[k] } else { bands[DODO_WIDTH + first + k] }
+        let (cos, sin) = (b.synthesis_pre_cos[k], b.synthesis_pre_sin[k])
+        let to = b.fft.reversed[k]
+        b.fft.im[to] = re * cos - im * sin
+        b.fft.re[to] = re * sin + im * cos
+    }
+    b.fft.transform()
+
+    std.slice.copy_within(mut s.state, 128, 0, 1152)
+    let n: u64 = 0
+    while n < 128 {
+        let re = std.simd.f32x4.load_slice(b.fft.im, n) * std.simd.f32x4.load_slice(b.synthesis_post_cos, n)
+        let im = std.simd.f32x4.load_slice(b.fft.re, n) * std.simd.f32x4.load_slice(b.synthesis_post_sin, n)
+        std.simd.f32x4.store_slice(re - im, mut s.state, n)
+        n += 4
+    }
+    let k: u64 = 0
+    while k < DODO_HOP {
+        let sum = std.simd.f32x4.splat(0.0)
+        for j in 0..5u64 {
+            let one = std.simd.f32x4.load_slice(s.state, 256 * j + k) * std.simd.f32x4.load_slice(b.window, 128 * j + k)
+            let two = std.simd.f32x4.load_slice(s.state, 256 * j + 192 + k) * std.simd.f32x4.load_slice(b.window, 128 * j + 64 + k)
+            sum = sum + (one + two)
+        }
+        std.simd.f32x4.store_slice(sum, mut output, k)
+        k += 4
+    }
+}

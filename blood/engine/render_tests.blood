@@ -1,0 +1,311 @@
+// The signal processing and the two renderers, in the same tests as the C# engine's.
+namespace ear
+
+priv const BLOCK: u64 = 1024
+
+/// The BEAR's data file, which scripts/fetch-bear-data.sh downloads.
+priv fn bear_data() -> BearData needs { std.sys.Fs } fails { Error } {
+    let file = std.sys.Fs.read("../build/bear/default_small.tf") catch { _ => fail Error.BadData }
+    BearData.load(file)?
+}
+
+priv fn noise(length: u64, seed: u64) -> Vec<f32> {
+    let state = seed * 2 + 1
+    let samples: Vec<f32> = []
+    for _ in 0..length {
+        state = (state * 48271) % 2147483647
+        samples.push((state.to_f64() / 2147483647.0 - 0.5).to_f32())
+    }
+    samples
+}
+
+priv fn bed(channel: u64, label: str, azimuth: f64) -> Item {
+    Item.Bed { channel, metadata: SpeakerMetadata { labels: [label.clone()], position: SpeakerPosition { a: azimuth } } }
+}
+
+priv fn object(channel: u64, azimuth: f64, diffuse: f64) -> Item {
+    Item.Object { channel, blocks: [Block { metadata: ObjectMetadata { polar: Polar { azimuth }, diffuse } }] }
+}
+
+/// One block of the channels of a file, those that are empty being muted.
+priv fn block_of(channels: Vec<Vec<f32>>, start: u64, block: u64) -> Channels {
+    let input = Channels.new(channels.len(), block)
+    for c in 0..channels.len() {
+        input.active[c] = !channels[c].is_empty()
+        for i in 0..block {
+            if start + i < channels[c].len() { input.samples[c * block + i] = channels[c][start + i] }
+        }
+    }
+    input
+}
+
+/// Render channels of a file block by block, from one of its blocks.
+priv fn render_bear(mut r: BearRenderer, items: Vec<Item>, input: Vec<Vec<f32>>, blocks: u64, first: u64, head: Rotation) -> Vec<Vec<f32>> fails { Error } {
+    let output: Vec<Vec<f32>> = [[], []]
+    let out = Channels.new(2, BLOCK)
+    for b in first..first + blocks {
+        r.process(items, block_of(input, b * BLOCK, BLOCK), b * BLOCK, head, mut out)?
+        for ear in 0..2 {
+            for x in out.of(ear) { output[ear].push(x) }
+        }
+    }
+    output
+}
+
+priv fn render_speakers(layout: str, items: Vec<Item>, input: Vec<Vec<f32>>, blocks: u64) -> Vec<Vec<f32>> fails { Error } {
+    let to = need(Layout.named(layout))?
+    let r = LoudspeakerRenderer.new(to, items, [], BLOCK, 48000)?
+    let output: Vec<Vec<f32>> = []
+    for _ in 0..to.len() { output.push([]) }
+    let out = Channels.new(to.len(), BLOCK)
+    for b in 0..blocks {
+        r.process(items, block_of(input, b * BLOCK, BLOCK), b * BLOCK, mut out)?
+        for c in 0..to.len() {
+            for x in out.of(c) { output[c].push(x) }
+        }
+    }
+    output
+}
+
+priv fn energy(samples: [f32]) -> f64 {
+    let sum: f64 = 0.0
+    for x in samples { sum += x.to_f64() * x.to_f64() }
+    sum
+}
+
+priv fn difference(a: [f32], b: [f32]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..a.len() { sum += (a[i] - b[i]).to_f64() * (a[i] - b[i]).to_f64() }
+    sum
+}
+
+test "the filter matrix convolves and sums its routes" {
+    let block: u64 = 64
+    // Filters shorter than, as long as and several times longer than a block
+    let longest = 3 * block + 17
+    let taps: Vec<f32> = Vec.filled(longest * 3, 0.0)
+    let lengths: [u64; 3] = [5, longest, block]
+    for f in 0..3 {
+        let filter = noise(lengths[f], f + 1)
+        for i in 0..lengths[f] { taps[f * longest + i] = filter[i] }
+    }
+    let input: Vec<Vec<f32>> = [noise(block * 8, 11), noise(block * 8, 12)]
+    let m = FilterMatrix.new(2, 2, block, longest)
+    m.set_routes([0, 1, 1], [0, 0, 1], taps, false)
+    let out = Channels.new(2, block)
+    for b in 0..8 {
+        m.process(block_of(input, b * block, block), mut out)
+        for i in 0..block {
+            let expected: [f64; 2] = [0.0; 2]
+            for t in 0..longest {
+                if b * block + i < t { break }
+                let at = b * block + i - t
+                expected[0] = expected[0] + (input[0][at] * taps[t]).to_f64() + (input[1][at] * taps[longest + t]).to_f64()
+                expected[1] = expected[1] + (input[1][at] * taps[2 * longest + t]).to_f64()
+            }
+            near(out.of(0)[i].to_f64(), expected[0], 1e-4, "output 0, block $b, sample $i")
+            near(out.of(1)[i].to_f64(), expected[1], 1e-4, "output 1, block $b, sample $i")
+        }
+    }
+}
+
+test "changing filters with a crossfade moves between the outputs within a block" {
+    let one: Vec<Vec<f32>> = [Vec.filled(256, 1.0)]
+    let m = FilterMatrix.new(1, 1, 64, 1)
+    let out = Channels.new(1, 64)
+    m.set_routes([0], [0], [1.0], false)
+    m.process(block_of(one, 0, 64), mut out)
+    near(out.samples[63].to_f64(), 1.0, 1e-5, "before")
+    m.set_routes([0], [0], [0.25], true)
+    m.process(block_of(one, 64, 64), mut out)
+    for i in 1..64 {
+        assert out.samples[i] < out.samples[i - 1]
+        assert out.samples[i - 1] - out.samples[i] < 2.0 * 0.75 / 64.0
+    }
+    near(out.samples[63].to_f64(), 0.25, 1e-5, "end of the fade")
+    m.process(block_of(one, 128, 64), mut out)
+    near(out.samples[0].to_f64(), 0.25, 1e-5, "after")
+    m.reset()
+    m.process(block_of([[]], 0, 64), mut out)
+    assert energy(out.samples) == 0.0
+}
+
+test "the delay line delays by whole, fractional and moving amounts" {
+    let block: u64 = 64
+    let wave: Vec<f32> = []
+    let ramp: Vec<f32> = []
+    for i in 0..256 {
+        wave.push((i.to_f64() * 0.05).sin().to_f32())
+        ramp.push(i.to_f32())
+    }
+    let line = DelayLine.new(block, 20)
+    let out: Vec<f32> = Vec.filled(block, 0.0)
+    for b in 0..4 {
+        assert line.write(wave.view_of()[b * block..(b + 1) * block], true)
+        line.read(mut out, 7.0, 7.0)
+        for i in 0..block { assert out[i] == if b * block + i >= 7 { wave[b * block + i - 7] } else { 0.0 } }
+        line.read(mut out, 7.5, 7.5)
+        for i in 0..block {
+            let at = b * block + i
+            if at >= 10 { near(out[i].to_f64(), ((at.to_f64() - 7.5) * 0.05).sin(), 1e-5, "sample $at") }
+        }
+    }
+    // On a ramp, the output is the ramp read earlier by the delay, so it shows the delay sample by sample
+    line.reset()
+    let _ = line.write(ramp.view_of()[0..block], true)
+    let _ = line.write(ramp.view_of()[block..2 * block], true)
+    line.read(mut out, 4.0, 12.0)
+    for i in 0..block { near((block + i).to_f64() - out[i].to_f64(), 4.0 + 8.0 * (i + 1).to_f64() / 64.0, 1e-3, "moving delay $i") }
+}
+
+test "gain compensation follows the BEAR's formulas" {
+    provide { std.sys.Host } {
+        let data = bear_data()?
+        let cases = fixture("render_bear_compensation")?
+        let n = data.speakers()
+        for kind in 0..2 {
+            let list = field(cases, if kind == 0 { "objects" } else { "directSpeakers" })?
+            for i in 0..list.len() {
+                let c = nth(list, i)?
+                let gains: Vec<f64> = Vec.filled(n * 2, 0.0)
+                for s in 0..n * 2 {
+                    if field(c, "gains")?.get_view("$s") is .Some(gain) { gains[s] = gain.as_f64() ?? 0.0 }
+                }
+                let actual = if kind == 0 { data.compensation(gains, number(c, "delayLeft")?, number(c, "delayRight")?, 0) } else { data.bed_compensation(gains.view_of()[0..n], 0) }
+                near(actual, number(c, "expected")?, 1e-6, "kind $kind, case $i")
+            }
+        }
+    }
+}
+
+test "an impulse on a loudspeaker comes out as its two room responses" {
+    provide { std.sys.Host } {
+        let expected = fixture("render_bear_impulse")?
+        let items: Vec<Item> = [bed(0, "M+030", 30.0)]
+        let r = BearRenderer.new(bear_data()?, items, BLOCK, 48000)?
+        let impulse: Vec<f32> = Vec.filled(BLOCK, 0.0)
+        impulse[0] = 1.0
+        let out = render_bear(mut r, items, [impulse], 5, 0, NO_ROTATION)?
+        let start = number(expected, "start")?.to_u64()
+        for ear in 0..2 {
+            let samples = nth(field(expected, "samples")?, ear)?
+            for i in 0..samples.len() { near(out[ear][start + i].to_f64(), num(samples, i)?, 2e-5, "ear $ear, sample $i") }
+            near(energy(out[ear]), num(field(expected, "energy")?, ear)?, 1e-4, "energy at ear $ear")
+        }
+    }
+}
+
+test "turning the head towards a source makes it frontal" {
+    provide { std.sys.Host } {
+        let sound: Vec<Vec<f32>> = [noise(BLOCK * 6, 2)]
+        let side: Vec<Item> = [object(0, 30.0, 0.0)]
+        let front: Vec<Item> = [object(0, 0.0, 0.0)]
+        let r = BearRenderer.new(bear_data()?, side, BLOCK, 48000)?
+        let turned = render_bear(mut r, side, sound, 6, 0, Rotation.of_head(30.0, 0.0))?
+        r.reset()
+        let still = render_bear(mut r, side, sound, 6, 0, NO_ROTATION)?
+        let f = BearRenderer.new(bear_data()?, front, BLOCK, 48000)?
+        let frontal = render_bear(mut f, front, sound, 6, 0, NO_ROTATION)?
+        assert energy(still[0]) > 1.3 * energy(still[1])
+        for ear in 0..2 {
+            assert difference(turned[ear], frontal[ear]) < 1e-6 * energy(frontal[ear])
+            assert difference(still[ear], frontal[ear]) > 0.01 * energy(frontal[ear])
+        }
+    }
+}
+
+test "starting over from a position gives what playing through gives" {
+    provide { std.sys.Host } {
+        let input: Vec<Vec<f32>> = [noise(BLOCK * 10, 3), noise(BLOCK * 10, 4)]
+        let near_left = ObjectMetadata { polar: Polar { azimuth: 40.0 } }
+        let near_right = ObjectMetadata { polar: Polar { azimuth: -40.0, elevation: 10.0 } }
+        let items: Vec<Item> = [
+            bed(0, "M-030", -30.0)
+            Item.Object { channel: 1, blocks: [
+                Block { metadata: near_left, start: .Some(0.0), duration: .Some(0.1) }
+                Block { metadata: near_right, start: .Some(0.1), duration: .Some(0.1) }
+            ] }
+        ]
+        let r = BearRenderer.new(bear_data()?, items, BLOCK, 48000)?
+        let through = render_bear(mut r, items, input, 10, 0, NO_ROTATION)?
+        r.reset()
+        let restarted = render_bear(mut r, items, input, 6, 4, NO_ROTATION)?
+        for ear in 0..2 {
+            for i in 4 * BLOCK..6 * BLOCK { near(restarted[ear][i].to_f64(), through[ear][4 * BLOCK + i].to_f64(), 1e-5, "ear $ear, sample $i") }
+        }
+    }
+}
+
+test "ambisonics from the left is louder in the left ear and follows the head" {
+    provide { std.sys.Host } {
+        let sound = noise(BLOCK * 6, 6)
+        // A first-order plane wave from the left: W and Y carry it, Z and X are silent
+        let input: Vec<Vec<f32>> = [sound.clone(), sound, [], []]
+        let items: Vec<Item> = [Item.Hoa { channels: [0, 1, 2, 3], metadata: HoaMetadata { orders: [0, 1, 1, 1], degrees: [0, -1, 0, 1] } }]
+        let r = BearRenderer.new(bear_data()?, items, BLOCK, 48000)?
+        let out = render_bear(mut r, items, input, 6, 0, NO_ROTATION)?
+        assert energy(out[0]) > 2.0 * energy(out[1])
+        r.reset()
+        let faced = render_bear(mut r, items, input, 6, 0, Rotation.of_head(90.0, 0.0))?
+        assert energy(faced[0]) < 1.5 * energy(faced[1]) && energy(faced[1]) < 1.5 * energy(faced[0])
+    }
+}
+
+test "a bed channel dragged while it plays becomes an object without a click" {
+    provide { std.sys.Host } {
+        // A steady tone, on which any step in gain or delay stands out
+        let tone: Vec<f32> = []
+        for i in 0..BLOCK * 12 { tone.push((i.to_f64() * 0.02).sin().to_f32()) }
+        let items: Vec<Item> = [bed(0, "M+030", 30.0)]
+        let r = BearRenderer.new(bear_data()?, items, BLOCK, 48000)?
+        let before = render_bear(mut r, items, [tone.clone()], 6, 0, NO_ROTATION)?
+        items[0] = object(0, -60.0, 0.0)
+        r.changed(items, 0)
+        let after = render_bear(mut r, items, [tone.clone()], 6, 6, NO_ROTATION)?
+        for ear in 0..2 {
+            let last = before[ear][6 * BLOCK - 1]
+            let step: f32 = 0.0
+            for i in 5 * BLOCK..6 * BLOCK - 1 { step = step.max((before[ear][i + 1] - before[ear][i]).abs()) }
+            for x in after[ear] {
+                assert (x - last).abs() < 3.0 * step
+                last = x
+            }
+        }
+        assert energy(after[1].view_of()[4 * BLOCK..6 * BLOCK]) > energy(after[0].view_of()[4 * BLOCK..6 * BLOCK])
+    }
+}
+
+test "a bed channel goes to its loudspeaker only, and the LFE to the subwoofer or nowhere" {
+    let sound = noise(BLOCK * 3, 7)
+    let layout = need(Layout.named("0+5+0"))?
+    let out = render_speakers("0+5+0", [bed(0, "M-110", -110.0)], [sound.clone()], 3)?
+    let to = need(layout.index_of("M-110"))?
+    for c in 0..out.len() {
+        if c != to { assert energy(out[c]) == 0.0 }
+    }
+    for i in DECORRELATOR_DELAY..out[to].len() { near(out[to][i].to_f64(), sound[i - DECORRELATOR_DELAY].to_f64(), 1e-6, "sample $i") }
+
+    let lfe: Vec<Item> = [Item.Bed { channel: 0, metadata: SpeakerMetadata { labels: ["LFE1"], position: SpeakerPosition { b: -30.0 }, low_pass: .Some(120.0) } }]
+    let surround = render_speakers("0+5+0", lfe, [sound.clone()], 2)?
+    for c in 0..surround.len() { assert (energy(surround[c]) > 0.0) == layout.speakers[c].is_lfe }
+    let stereo = render_speakers("0+2+0", lfe, [sound], 2)?
+    assert energy(stereo[0]) + energy(stereo[1]) == 0.0
+}
+
+test "an object moves between its blocks without a stepped gain" {
+    // From the left loudspeaker to the right one, on a constant signal so the output is the gain itself
+    let two = 2.0 * 1024.0 / 48000.0
+    let left = ObjectMetadata { polar: Polar { azimuth: 30.0 } }
+    let right = ObjectMetadata { polar: Polar { azimuth: -30.0 } }
+    let items: Vec<Item> = [Item.Object { channel: 0, blocks: [
+        Block { metadata: left, start: .Some(0.0), duration: .Some(two) }
+        Block { metadata: right, start: .Some(two), duration: .Some(2.0 * two) }
+        Block { metadata: right, start: .Some(3.0 * two), duration: .Some(2.0 * two), interpolation: .Some(0.0) }
+    ] }]
+    let out = render_speakers("0+2+0", items, [Vec.filled(BLOCK * 8, 1.0)], 8)?
+    let latency = DECORRELATOR_DELAY
+    near(out[0][latency + 100].to_f64(), 1.0, 1e-4, "start left")
+    near(out[1][latency + 4 * BLOCK].to_f64(), 0.5, 0.01, "half way")
+    near(out[1][latency + 6 * BLOCK].to_f64(), 1.0, 1e-4, "end right")
+    for i in latency + 1..out[0].len() { assert (out[0][i] - out[0][i - 1]).abs() < 1e-3 }
+}

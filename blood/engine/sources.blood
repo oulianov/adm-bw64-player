@@ -1,0 +1,103 @@
+// Port of the gain caching and interpolation of gain_calc_objects.cpp of visr_bear (GainCalcObjects::Point and
+// PerObject).
+namespace ear
+
+/// The calculator's results for one block of an object.
+priv struct BlockGains {
+    block: Option<u64> = .None
+    direct: Vec<f64>
+    diffuse: Vec<f64>
+}
+
+/// The gains of one object at any time: the gain calculator's results for the object's blocks, mixed as `timeline_at`
+/// says. Results are kept for the blocks in use, so the calculator only runs when playback reaches a new block or after
+/// `invalidate`.
+priv struct ObjectTrack {
+    cursor: Cursor
+    first: BlockGains
+    second: BlockGains
+}
+
+pub fn ObjectTrack.new(blocks: Vec<Block>, speakers: u64) -> ObjectTrack {
+    ObjectTrack {
+        cursor: Cursor.new(blocks)
+        first: BlockGains { direct: Vec.filled(speakers, 0.0), diffuse: Vec.filled(speakers, 0.0) }
+        second: BlockGains { direct: Vec.filled(speakers, 0.0), diffuse: Vec.filled(speakers, 0.0) }
+    }
+}
+
+/// Forget the calculator's results, as its inputs have changed.
+pub fn ObjectTrack.invalidate(mut t: ObjectTrack, blocks: Vec<Block>) {
+    t.cursor = Cursor.new(blocks)
+    t.first.block = .None
+    t.second.block = .None
+}
+
+/// Set the gains at a time in seconds, for a listener whose head is turned.
+pub fn ObjectTrack.at(mut t: ObjectTrack, calculator: ObjectGains, listener: Rotation, blocks: Vec<Block>, time: f64, mut direct: [f64], mut diffuse: [f64]) fails { Error } {
+    let point = timeline_at(blocks, t.cursor.seek(blocks, time), time)
+    let .Some(to) = point.to else {
+        std.slice.fill(mut direct, 0.0)
+        std.slice.fill(mut diffuse, 0.0)
+        return
+    }
+    let to_second = t.keep(calculator, listener, blocks, to, point.from)?
+    let alone = point.from is .None || point.mix >= 1.0
+    let from_second = if alone { false } else { t.keep(calculator, listener, blocks, point.from ?? 0, .Some(to))? }
+    let target = if to_second { t.second } else { t.first }
+    if alone {
+        let _ = std.slice.copy_from(mut direct, target.direct)
+        let _ = std.slice.copy_from(mut diffuse, target.diffuse)
+        return
+    }
+    let origin = if from_second { t.second } else { t.first }
+    let p = point.mix
+    for i in 0..direct.len() {
+        direct[i] = origin.direct[i] * (1.0 - p) + target.direct[i] * p
+        diffuse[i] = origin.diffuse[i] * (1.0 - p) + target.diffuse[i] * p
+    }
+}
+
+/// Have the gains of a block ready, computed unless they are kept, in which case they replace those of a block that is
+/// not `also_needed`. Answers whether they are in the second place instead of the first.
+pub fn ObjectTrack.keep(mut t: ObjectTrack, calculator: ObjectGains, listener: Rotation, blocks: Vec<Block>, block: u64, also_needed: Option<u64>) -> bool fails { Error } {
+    if t.first.block == .Some(block) { return false }
+    if t.second.block == .Some(block) { return true }
+    let metadata = turned_object(blocks[block].metadata, listener)
+    if t.first.block is .Some(_) && t.first.block == also_needed {
+        t.second.block = .None
+        calculator.calculate(metadata, mut t.second.direct, mut t.second.diffuse)?
+        t.second.block = .Some(block)
+        return true
+    }
+    t.first.block = .None
+    calculator.calculate(metadata, mut t.first.direct, mut t.first.diffuse)?
+    t.first.block = .Some(block)
+    false
+}
+
+/// A block of an object as the listener hears it (adapt_otm): its position turned against the head. The head can only be
+/// turned around polar positions.
+priv fn turned_object(m: ObjectMetadata, listener: Rotation) -> ObjectMetadata {
+    if listener == NO_ROTATION { return m }
+    let turned = m.to_polar()
+    turned.polar = listener.rotate(turned.polar.to_vector()).to_polar()
+    turned
+}
+
+/// A bed channel as the BEAR pans it (adapt_dstm): by its position alone, turned against the head, as with the head
+/// turned it is no longer the loudspeaker its labels and bounds describe.
+priv fn turned_bed(m: SpeakerMetadata, listener: Rotation) -> SpeakerMetadata {
+    let p = m.position
+    let position = SpeakerPosition { cartesian: p.cartesian, a: p.a, b: p.b, c: p.c }
+    if listener != NO_ROTATION {
+        if p.cartesian {
+            let v = listener.rotate(Vec3.of(p.a, p.b, p.c))
+            position = SpeakerPosition { cartesian: true, a: v.x, b: v.y, c: v.z }
+        } else {
+            let v = listener.rotate((Polar { azimuth: p.a, elevation: p.b, distance: p.c }).to_vector()).to_polar()
+            position = SpeakerPosition { a: v.azimuth, b: v.elevation, c: v.distance }
+        }
+    }
+    SpeakerMetadata { position, low_pass: m.low_pass, high_pass: m.high_pass }
+}

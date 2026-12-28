@@ -1,0 +1,105 @@
+name: Desktop player
+
+# Builds the Blood player for every system. A tag such as v1.0.0 also makes a release of it.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: ["blood/**", ".github/workflows/blood-release.yml", ".github/actions/blood/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [macos-15, ubuntu-24.04, ubuntu-24.04-arm, windows-2025]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/blood
+
+      - name: Install what the window needs
+        if: runner.os == 'Linux'
+        env:
+          WGPU: v29.0.1.1
+        run: |
+          sudo apt-get install -yq --no-install-recommends libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+            libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev mesa-vulkan-drivers fonts-dejavu-core xvfb patchelf
+          case "$(uname -m)" in
+            aarch64) sum=015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a ;;
+            *) sum=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/wgpu.zip" "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU/wgpu-linux-$(uname -m)-release.zip"
+          echo "$sum  $RUNNER_TEMP/wgpu.zip" | sha256sum -c
+          sudo unzip -qo "$RUNNER_TEMP/wgpu.zip" -d /usr/local
+          sudo ldconfig
+
+      - run: scripts/fetch-bear-data.sh
+
+      - name: Compare the sound with the other systems
+        run: blood/tools/same-sound.sh
+
+      - name: Test
+        working-directory: blood
+        run: |
+          mkdir -p "$RUNNER_TEMP/data"
+          cp ../src/AdmBw64Player.Core/Ear/Resources/2094_common_definitions.xml ../src/AdmBw64Player.Core/Ear/Resources/Design_5200_100_random.dat ../build/bear/default_small.tf "$RUNNER_TEMP/data/"
+          export ADM_PLAYER_DATA="$RUNNER_TEMP/data"
+          blood test engine
+          blood test desktop
+
+      - name: Build
+        run: |
+          version=0.0.0
+          case "$GITHUB_REF" in refs/tags/v*) version="${GITHUB_REF_NAME#v}" ;; esac
+          blood/tools/build-desktop.sh packages "$version"
+
+      - name: Open the window
+        run: |
+          mkdir opened
+          case "$RUNNER_OS" in
+            macOS) ditto -x -k packages/*.zip opened && program="opened/ADM BW64 Player.app/Contents/MacOS/adm-player" ;;
+            Linux) tar -xzf packages/*.tar.gz -C opened && program="$(echo opened/*/adm-player)" ;;
+            Windows) 7z x -bso0 -oopened packages/*.zip && program="$(echo opened/*/adm-player.exe)" ;;
+          esac
+          run=""
+          if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; fi
+          $run "$program" --play --silent --picture window.png
+          test -s window.png
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.system }}
+          path: packages/*
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: window-${{ matrix.system }}
+          path: window.png
+          if-no-files-found: ignore
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "{macos,ubuntu,windows}-*"
+          path: packages
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" packages/* --repo "$GITHUB_REPOSITORY" --title "ADM BW64 Player ${GITHUB_REF_NAME#v}" --generate-notes

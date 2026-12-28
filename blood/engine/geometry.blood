@@ -1,0 +1,194 @@
+namespace ear
+
+/// Degrees in a radian.
+pub const DEGREES: f64 = 57.295_779_513_082_32
+
+/// A vector in the ADM Cartesian system: X to the right, Y to the front, Z up. Double precision, like the reference
+/// renderer, so results can be compared with it.
+@derive(Copy, Eq, Show)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub const FRONT: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+priv const ORIGIN: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+pub fn Vec3.of(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+pub fn Vec3.scaled(a: Vec3, k: f64) -> Vec3 { Vec3 { x: a.x * k, y: a.y * k, z: a.z * k } }
+
+pub fn Vec3.divided(a: Vec3, k: f64) -> Vec3 { Vec3 { x: a.x / k, y: a.y / k, z: a.z / k } }
+
+@inline
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+pub fn Vec3.norm(a: Vec3) -> f64 { a.dot(a).sqrt() }
+
+pub fn Vec3.normalized(a: Vec3) -> Vec3 { a.divided(a.norm()) }
+
+/// Azimuth of a vector in degrees, positive to the left.
+pub fn Vec3.azimuth(a: Vec3) -> f64 { 0.0 - a.x.atan2(a.y) * DEGREES }
+
+/// Elevation of a vector in degrees, positive up.
+pub fn Vec3.elevation(a: Vec3) -> f64 { a.z.atan2((a.x * a.x + a.y * a.y).sqrt()) * DEGREES }
+
+pub fn Vec3.to_polar(a: Vec3) -> Polar {
+    Polar { azimuth: a.azimuth(), elevation: a.elevation(), distance: a.norm() }
+}
+
+/// An ADM polar position: azimuth in degrees, positive to the left; elevation in degrees, positive up; distance
+/// relative to the loudspeaker sphere.
+@derive(Copy, Eq, Show)
+pub struct Polar {
+    pub azimuth: f64 = 0.0
+    pub elevation: f64 = 0.0
+    pub distance: f64 = 1.0
+}
+
+pub fn Polar.to_vector(p: Polar) -> Vec3 {
+    let az = p.azimuth / DEGREES
+    let el = p.elevation / DEGREES
+    Vec3 {
+        x: (0.0 - az).sin() * el.cos() * p.distance
+        y: (0.0 - az).cos() * el.cos() * p.distance
+        z: el.sin() * p.distance
+    }
+}
+
+/// The unit vector for an azimuth and elevation in degrees.
+pub fn direction(azimuth: f64, elevation: f64) -> Vec3 { (Polar { azimuth, elevation }).to_vector() }
+
+/// The angle y moved by whole turns until it is in [x, x + 360).
+priv fn relative_angle(x: f64, y: f64) -> f64 {
+    let r = y
+    while r - 360.0 >= x { r -= 360.0 }
+    while r < x { r += 360.0 }
+    r
+}
+
+/// Whether the angle x is in the range that runs from start to end, end being clockwise from start. A range of
+/// (-180, 180) is every angle, while (-180, -180) is a single one.
+priv fn inside_angle_range(x: f64, start: f64, end: f64, tolerance: f64) -> bool {
+    let e = end
+    while e - 360.0 > start { e -= 360.0 }
+    while e < start { e += 360.0 }
+    let from = start - tolerance
+    let a = x
+    while a - 360.0 >= from { a -= 360.0 }
+    while a < from { a += 360.0 }
+    a <= e + tolerance
+}
+
+/// The axes of a coordinate system turned so that its Y axis points at the given direction: its X, Y and Z axes.
+priv fn local_axes(azimuth: f64, elevation: f64) -> (Vec3, Vec3, Vec3) {
+    (direction(azimuth - 90.0, 0.0), direction(azimuth, elevation), direction(azimuth, elevation + 90.0))
+}
+
+/// Linear interpolation through the points (xp, yp), xp rising, holding the end values outside them.
+priv fn interp(x: f64, xp: [f64], yp: [f64]) -> f64 {
+    if x <= xp[0] { return yp[0] }
+    for i in 0..xp.len() - 1 {
+        if xp[i + 1] > x {
+            return yp[i] + (yp[i + 1] - yp[i]) / (xp[i + 1] - xp[i]) * (x - xp[i])
+        }
+    }
+    yp[yp.len() - 1]
+}
+
+/// The order that takes the corners of a convex, roughly flat polygon around its edge.
+priv fn ngon_vertex_order(vertices: Vec<Vec3>) -> Vec<u64> {
+    let centre = ORIGIN
+    for v in vertices { centre = centre.add(v) }
+    centre = centre.divided(vertices.len().to_f64())
+
+    // The corners are sorted by their angle on a plane through the centre, spanned by the first corner and the corner
+    // least in line with it. These two are not at right angles, which only skews the plane.
+    let a = vertices[0].sub(centre)
+    let b = ORIGIN
+    let least = std.f64.MAX
+    for i in 1..vertices.len() {
+        let v = vertices[i].sub(centre)
+        let alignment = v.dot(a).abs()
+        if alignment < least {
+            least = alignment
+            b = v
+        }
+    }
+    let angles: Vec<f64> = []
+    let order: Vec<u64> = []
+    for i in 0..vertices.len() {
+        let v = vertices[i].sub(centre)
+        angles.push(v.dot(a).atan2(v.dot(b)))
+        order.push(i)
+    }
+    order.sort_by { x, y => if angles[x] < angles[y] { Ordering.Less } else if angles[x] > angles[y] { Ordering.Greater } else { Ordering.Equal } }
+    order
+}
+
+/// A rotation as a unit quaternion. For a listener it is the orientation of the head with the convention of
+/// bear::Listener: it takes directions of the room to directions relative to the head, so a head turned by an angle a
+/// to the left is a rotation of -a around Z.
+@derive(Copy, Eq, Show)
+pub struct Rotation {
+    pub w: f64 = 1.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+pub const NO_ROTATION: Rotation = Rotation { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+
+/// The same rotation as a unit quaternion. Nothing (all zero) counts as facing the front.
+pub fn Rotation.normalized(q: Rotation) -> Rotation {
+    let norm = (q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z).sqrt()
+    if norm > 0.0 && norm.is_finite() {
+        Rotation { w: q.w / norm, x: q.x / norm, y: q.y / norm, z: q.z / norm }
+    } else {
+        NO_ROTATION
+    }
+}
+
+pub fn Rotation.inverse(q: Rotation) -> Rotation { Rotation { w: q.w, x: 0.0 - q.x, y: 0.0 - q.y, z: 0.0 - q.z } }
+
+/// A turn to the left by an angle in radians, seen from above.
+pub fn Rotation.around_z(angle: f64) -> Rotation {
+    Rotation { w: (angle / 2.0).cos(), x: 0.0, y: 0.0, z: (angle / 2.0).sin() }
+}
+
+/// The orientation of a head turned to the left, then tilted up, by angles in degrees.
+pub fn Rotation.of_head(yaw: f64, pitch: f64) -> Rotation {
+    let up = pitch / DEGREES / 2.0
+    let turn = Rotation { w: up.cos(), x: 0.0 - up.sin(), y: 0.0, z: 0.0 }
+    turn.after(Rotation.around_z(0.0 - yaw / DEGREES))
+}
+
+/// The rotation that applies b first, then a.
+pub fn Rotation.after(a: Rotation, b: Rotation) -> Rotation {
+    Rotation {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+    }
+}
+
+pub fn Rotation.rotate(q: Rotation, v: Vec3) -> Vec3 {
+    let axis = Vec3 { x: q.x, y: q.y, z: q.z }
+    let t = axis.cross(v).scaled(2.0)
+    v.add(t.scaled(q.w)).add(axis.cross(t))
+}
+
+/// Whether two rotations are the same as far as cached gains are concerned.
+pub fn Rotation.near(a: Rotation, b: Rotation) -> bool {
+    (a.w - b.w).abs() <= 1e-6 && (a.x - b.x).abs() <= 1e-6 && (a.y - b.y).abs() <= 1e-6 && (a.z - b.z).abs() <= 1e-6
+}

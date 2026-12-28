@@ -1,0 +1,141 @@
+// The piece: 80 seconds at 120 beats per minute that end where they begin. Its bed is a soft 5.1.4 pad, and its objects
+// are six instruments, of which four at most play at a time. Four stay where they are; the choir goes slowly around the
+// listener, and the lead that takes over from it goes slowly from side to side.
+namespace demo
+
+/// Seconds in a beat, and in a chord of two bars. A round is four chords.
+priv const BEAT: f64 = 0.5
+priv const CHORD: f64 = 4.0
+pub const LENGTH: f64 = 80.0
+
+pub const BED: u64 = 10
+
+/// What an object of the piece is called, by its channel after those of the bed.
+pub const NAMES: [str; 6] = ["Kick", "Bass", "Plucks", "Bells", "Choir", "Lead"]
+
+/// Chords as MIDI notes: root of the bass, then the voices of the pad from low to high.
+priv const CHORDS: [[f64; 5]; 4] = [
+    [38.0, 53.0, 57.0, 60.0, 64.0]
+    [34.0, 50.0, 53.0, 57.0, 60.0]
+    [41.0, 52.0, 57.0, 60.0, 67.0]
+    [36.0, 52.0, 55.0, 60.0, 62.0]
+]
+
+/// What the lead plays over each chord: note, beat it starts on, beats it lasts.
+priv const MELODY: [[(f64, f64, f64); 4]; 4] = [
+    [(74.0, 0.0, 1.5), (76.0, 1.5, 0.5), (77.0, 2.0, 2.5), (72.0, 5.0, 2.5)]
+    [(69.0, 0.0, 3.0), (72.0, 3.0, 1.0), (74.0, 4.0, 2.0), (77.0, 6.0, 2.0)]
+    [(76.0, 0.0, 3.5), (72.0, 4.0, 1.0), (69.0, 5.0, 1.0), (67.0, 6.0, 2.0)]
+    [(67.0, 0.0, 2.0), (72.0, 2.0, 1.0), (74.0, 3.0, 4.5), (72.0, 7.5, 0.5)]
+]
+
+/// What the plucks play in a bar of eighth notes: voices of the chord, or 0 for a rest.
+priv const PATTERN: [u64; 8] = [1, 3, 4, 0, 2, 4, 3, 0]
+
+priv fn pitch(midi: f64) -> f64 { 440.0 * 2.0f64.pow((midi - 69.0) / 12.0) }
+
+/// The piece as notes for each of its channels, in order of time.
+pub struct Song {
+    pub notes: Vec<Vec<Note>>
+    /// The start of the file: everything in front of the audio.
+    pub header: Vec<u8>
+}
+
+pub const CHANNELS: u64 = 16
+
+pub fn length_in_samples() -> u64 { (LENGTH * RATE).to_u64() }
+
+/// The part with the beat and the lead, in which the choir and the bells are silent.
+priv fn full(t: f64) -> bool { t >= 32.0 && t < 64.0 }
+
+priv fn score() -> Vec<Vec<Note>> {
+    let notes: Vec<Vec<Note>> = []
+    for _ in 0..CHANNELS { notes.push([]) }
+    for bar in 0..40u64 {
+        let t = bar.to_f64() * BEAT * 4.0
+        let chord = CHORDS[bar / 2 % 4]
+
+        // Bed: every loudspeaker has its own mistuning of two of the chord's notes, and the heights an octave more
+        if bar % 2 == 0 {
+            let places: [u64; 9] = [0, 1, 2, 4, 5, 6, 7, 8, 9]
+            for i in 0..places.len() {
+                let high = places[i] >= 6
+                for k in 0..2u64 {
+                    let midi = chord[1 + (i + k * 2) % 4] + (if high { 12.0 } else { 0.0 })
+                    let gain = if places[i] == 2 { 0.02 } else if high { 0.022 } else { 0.036 }
+                    notes[places[i]].push(Note { voice: .Pad, start: t, length: CHORD - 0.6, frequency: pitch(midi), gain, seed: bar * 64 + i * 8 + k })
+                }
+            }
+        }
+        if full(t) {
+            for beat in [0.0f64, 2.0] {
+                notes[BED].push(Note { voice: .Kick, start: t + beat * BEAT, length: 0.0, gain: 0.42, seed: 3 })
+                notes[3].push(Note { voice: .Sub, start: t + beat * BEAT, length: 0.0, gain: 0.26 })
+            }
+        }
+        // The bass answers the kick
+        if t >= 16.0 && t < 64.0 {
+            for beat in [1.0f64, 1.5, 3.0] {
+                notes[BED + 1].push(Note { voice: .Bass, start: t + beat * BEAT, length: 0.2, frequency: pitch(chord[0]), gain: 0.22 })
+            }
+        }
+        if t >= 16.0 && t < 76.0 {
+            for i in 0..PATTERN.len() {
+                if PATTERN[i] == 0 { continue }
+                notes[BED + 2].push(Note { voice: .Pluck, start: t + i.to_f64() * BEAT / 2.0, length: 0.1, frequency: pitch(chord[PATTERN[i]] + 12.0), gain: 0.2 })
+            }
+        }
+        if bar % 2 == 0 && !full(t) && t < 76.0 {
+            notes[BED + 3].push(Note { voice: .Bell, start: t + 1.0, length: 0.0, frequency: pitch(chord[3] + 12.0), gain: 0.16 })
+            notes[BED + 3].push(Note { voice: .Bell, start: t + 2.5, length: 0.0, frequency: pitch(chord[4] + 12.0), gain: 0.12 })
+        }
+        if bar % 2 == 0 && !full(t) {
+            notes[BED + 4].push(Note { voice: .Choir, start: t, length: CHORD - 1.0, frequency: pitch(chord[2]), gain: 0.16, seed: bar })
+            notes[BED + 4].push(Note { voice: .Choir, start: t + 0.1, length: CHORD - 1.1, frequency: pitch(chord[4]), gain: 0.1, seed: bar + 50 })
+        }
+        if bar % 2 == 0 && full(t) {
+            for (midi, beat, beats) in MELODY[bar / 2 % 4] {
+                notes[BED + 5].push(Note { voice: .Lead, start: t + beat * BEAT, length: beats * BEAT - 0.06, frequency: pitch(midi), gain: 0.14 })
+            }
+        }
+    }
+    notes
+}
+
+/// Seconds between the blocks of a moving object's metadata.
+priv const STEP: f64 = 0.25
+
+/// Where an object is, and how large.
+priv fn place(object: u64, t: f64) -> ear.ObjectMetadata {
+    match object {
+        0 => ear.ObjectMetadata { polar: polar(0.0, -8.0), width: 20.0 },
+        1 => ear.ObjectMetadata { polar: polar(0.0, -20.0), width: 30.0 },
+        2 => ear.ObjectMetadata { polar: polar(-70.0, 0.0) },
+        3 => ear.ObjectMetadata { polar: polar(130.0, 45.0) },
+        // Twice around in the whole piece, from the front to the left
+        4 => ear.ObjectMetadata { polar: polar(t * 9.0, 5.0), width: 15.0 },
+        // From side to side and back in 32 seconds, a little above
+        _ => ear.ObjectMetadata { polar: polar(80.0 * wave(t / 32.0), 20.0) },
+    }
+}
+
+priv fn polar(azimuth: f64, elevation: f64) -> ear.Polar { ear.Polar { azimuth: wrapped(azimuth), elevation } }
+
+/// A sine wave of a number of periods.
+priv fn wave(x: f64) -> f64 { (x * 6.283185307179586).sin() }
+
+/// The same direction between -180 and 180 degrees.
+priv fn wrapped(azimuth: f64) -> f64 { azimuth - 360.0 * ((azimuth + 180.0) / 360.0).floor() }
+
+priv fn is_still(object: u64) -> bool { object < 4 }
+
+priv fn blocks_of(object: u64) -> Vec<ear.Block> {
+    if is_still(object) { return [ear.Block { metadata: place(object, 0.0), start: .Some(0.0), duration: .Some(LENGTH) }] }
+    let blocks: Vec<ear.Block> = []
+    for i in 0..(LENGTH / STEP).to_u64() {
+        let start = i.to_f64() * STEP
+        // A block says where the object is at its end
+        blocks.push(ear.Block { metadata: place(object, start + STEP), start: .Some(start), duration: .Some(STEP) })
+    }
+    blocks
+}

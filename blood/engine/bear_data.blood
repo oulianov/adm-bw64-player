@@ -1,0 +1,265 @@
+// Port of panner.cpp, data_file.cpp and tensorfile.cpp of visr_bear, and of the label reading of its api.cpp.
+namespace ear
+
+/// The contents of a BEAR data file: binaural room impulse responses (BRIRs) of a set of virtual loudspeakers for one or
+/// more head orientations ("views"), with the delays, decorrelation filters, gain compensation factors and HOA decoder
+/// that go with them, and the calculations the BEAR makes directly on them.
+pub struct BearData {
+    /// The only sample rate the data can be used at.
+    pub sample_rate: u64
+    /// The virtual loudspeakers sound is panned over before being made binaural.
+    pub layout: Layout
+    /// The name the data file gives itself, empty when it has none.
+    pub label: str
+    /// Direction the head looks in for each view.
+    pub views: Vec<Vec3>
+    /// One response per view, loudspeaker and ear, in that order (the ear changing fastest).
+    priv brirs: Vec<f32>
+    priv brir_length: u64
+    /// The delay in samples taken out of each of these responses, in the same order.
+    priv delays: Vec<f32>
+    /// One filter per loudspeaker.
+    priv decorrelators: Vec<f32>
+    priv decorrelator_length: u64
+    /// Delay of the decorrelation filters in samples, which the direct paths are delayed by to stay aligned.
+    priv decorrelation_delay: u64
+    priv front: u64
+    /// The "gain_norm_quick" factors, or nothing: for each whole direct-path delay, view, pair of gains (direct then
+    /// diffuse gains of all loudspeakers) and ear, in that order.
+    priv factors: Vec<f32>
+    priv factor_delays: u64
+    /// One decoding filter per HOA channel (in ACN order) and ear, in that order.
+    priv hoa_irs: Vec<f32>
+    priv hoa_length: u64
+    pub hoa_channels: u64
+    pub hoa_order: u64
+    /// Delay in samples that lines the HOA decoder up with the BRIR paths.
+    priv hoa_delay: f64
+}
+
+/// Read a BEAR data file (.tf): a JSON document in which arrays of numbers are references to binary data stored in the
+/// same file.
+pub fn BearData.load(file: [u8]) -> BearData fails { Error } {
+    if file.len() < 24 || !file[0..4].starts_with(['T', 'E', 'N', 'F']) || std.bytes.load_u32_le(file, 4) != 0 { fail Error.BadData }
+    let data_length = std.bytes.load_u64_le(file, 8)
+    let json_length = std.bytes.load_u64_le(file, 16)
+    if data_length > file.len() || json_length > file.len() || 24 + data_length + json_length > file.len() || json_length == 0 { fail Error.BadData }
+    let root = std.json.Value.parse_bytes(file[24 + data_length..24 + data_length + json_length]) catch { _ => fail Error.BadData }
+    if root.get_view("bear_data_version") is .Some(version) && (version.as_i64() ?? 1) > 0 { fail Error.BadData }
+
+    let (brirs, shape) = tensor(file, field(root, "brirs")?, 4)?
+    let count = shape[0]
+    let speakers = shape[1]
+    if count == 0 || speakers == 0 || shape[2] != 2 { fail Error.BadData }
+    let (view_values, views_shape) = tensor(file, field(root, "views")?, 2)?
+    if views_shape[0] != count || views_shape[1] != 3 { fail Error.BadData }
+    let views: Vec<Vec3> = []
+    for v in 0..count {
+        let view_direction = Vec3.of(view_values[v * 3].to_f64(), view_values[v * 3 + 1].to_f64(), view_values[v * 3 + 2].to_f64()).normalized()
+        // The orientation of a view is worked out as a turn to the left or right only
+        if view_direction.z.abs() >= 1e-6 { fail Error.BadData }
+        views.push(view_direction)
+    }
+    let (delays, delays_shape) = tensor(file, field(root, "delays")?, 3)?
+    if delays_shape[0] != count || delays_shape[1] != speakers || delays_shape[2] != 2 { fail Error.BadData }
+    let (decorrelators, decorrelators_shape) = tensor(file, field(root, "decorrelation_filters")?, 2)?
+    if decorrelators_shape[0] != speakers { fail Error.BadData }
+
+    let layout_value = field(root, "layout")?
+    let layout = match layout_value.as_str() {
+        .Some(name) => need(Layout.named(name))?,
+        .None => layout_of(layout_value)?,
+    }
+    layout = layout.without_lfe()
+    // The BEAR sends the gains for the layout straight to the virtual loudspeakers
+    if layout.len() != speakers { fail Error.BadData }
+
+    let factors: Vec<f32> = []
+    let factor_delays: u64 = 0
+    if root.get_view("gain_norm_quick") is .Some(gain_norm) {
+        let (values, factors_shape) = tensor(file, field(gain_norm, "factors")?, 5)?
+        if factors_shape[0] < 2 || factors_shape[1] != count || factors_shape[2] != speakers * 2 || factors_shape[3] != speakers * 2 || factors_shape[4] != 2 {
+            fail Error.BadData
+        }
+        factors = values
+        factor_delays = factors_shape[0]
+    }
+
+    let hoa = field(root, "hoa")?
+    let (hoa_irs, hoa_shape) = tensor(file, field(hoa, "irs")?, 3)?
+    if hoa_shape[1] != 2 { fail Error.BadData }
+    let hoa_order = hoa_shape[0].to_f64().sqrt().round().to_u64()
+    if hoa_order < 2 || hoa_order * hoa_order != hoa_shape[0] { fail Error.BadData }
+    let hoa_delay = if hoa.get_view("delay") is .Some(delay) { delay.as_f64() ?? 0.0 } else { 0.0 }
+
+    let label = ""
+    if root.get_view("metadata") is .Some(metadata) { label = need(field(metadata, "label")?.as_str())? }
+    let front = number(root, "front_loudspeaker")?.to_u64()
+    if front >= speakers { fail Error.BadData }
+    BearData {
+        sample_rate: number(root, "fs")?.round().to_u64()
+        layout, label, views, brirs, brir_length: shape[3], delays
+        decorrelators, decorrelator_length: decorrelators_shape[1]
+        decorrelation_delay: number(root, "decorrelation_delay")?.to_u64()
+        front, factors, factor_delays, hoa_irs, hoa_length: hoa_shape[2]
+        hoa_channels: hoa_shape[0], hoa_order: hoa_order - 1, hoa_delay
+    }
+}
+
+priv fn field(value: std.json.Value, name: str) -> view std.json.Value from { value } fails { Error } {
+    let .Some(found) = value.get_view(name) else { fail Error.BadData }
+    found
+}
+
+priv fn need<T>(move value: Option<T>) -> T fails { Error } {
+    let .Some(found) = value else { fail Error.BadData }
+    found
+}
+
+priv fn number(value: std.json.Value, name: str) -> f64 fails { Error } {
+    need(field(value, name)?.as_f64())?
+}
+
+/// The values of an array of 32-bit floats in row-major (C) order, and the number of elements along each dimension.
+priv fn tensor(file: [u8], value: std.json.Value, dimensions: u64) -> (Vec<f32>, Vec<u64>) fails { Error } {
+    if (field(value, "_tenf_type")?.as_str_view() ?? "") != "array" || (field(value, "dtype")?.as_str_view() ?? "") != "<f4" { fail Error.BadData }
+    let shape_value = field(value, "shape")?
+    let strides = field(value, "strides")?
+    if shape_value.len() != dimensions || strides.len() != dimensions { fail Error.BadData }
+    let shape: Vec<u64> = []
+    for d in 0..dimensions {
+        let .Some(size_value) = shape_value.at_view(d) else { fail Error.BadData }
+        let size = size_value.as_i64() ?? -1
+        if size < 0 || size > 1_000_000_000 { fail Error.BadData }
+        shape.push(size.to_u64())
+    }
+    // The BEAR's files store their arrays packed
+    let count: u64 = 1
+    for back in 0..dimensions {
+        let d = dimensions - 1 - back
+        let .Some(stride) = strides.at_view(d) else { fail Error.BadData }
+        if (stride.as_i64() ?? -1) != (count * 4).to_i64() { fail Error.BadData }
+        count *= shape[d]
+        if count > file.len() { fail Error.BadData }
+    }
+    let base = number(value, "base")?.to_u64()
+    if base + count * 4 > file.len() { fail Error.BadData }
+    let values: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count { values.push(std.f32.from_bits(std.bytes.load_u32_le(file, base + i * 4))) }
+    (values, shape)
+}
+
+priv fn layout_of(value: std.json.Value) -> Layout fails { Error } {
+    let channels = field(value, "channels")?
+    let speakers: Vec<Speaker> = []
+    for i in 0..channels.len() {
+        let .Some(channel) = channels.at_view(i) else { fail Error.BadData }
+        speakers.push(Speaker {
+            name: need(field(channel, "name")?.as_str())?
+            position: polar_of(field(channel, "polar_position")?)?
+            nominal: polar_of(field(channel, "polar_nominal_position")?)?
+            is_lfe: field(channel, "is_lfe")?.as_bool() ?? false
+        })
+    }
+    Layout { name: need(field(value, "name")?.as_str())?, speakers }
+}
+
+priv fn polar_of(value: std.json.Value) -> Polar fails { Error } {
+    Polar { azimuth: number(value, "azimuth")?, elevation: number(value, "elevation")?, distance: number(value, "distance")? }
+}
+
+/// Number of virtual loudspeakers.
+pub fn BearData.speakers(d: BearData) -> u64 { d.layout.speakers.len() }
+
+pub fn BearData.has_compensation(d: BearData) -> bool { !d.factors.is_empty() }
+
+/// The response of a view for a loudspeaker and an ear.
+pub fn BearData.brir(d: BearData, v: u64, speaker: u64, ear: u64) -> [f32] from { d } {
+    let at = ((v * d.speakers() + speaker) * 2 + ear) * d.brir_length
+    d.brirs.view_of()[at..at + d.brir_length]
+}
+
+/// Delay in samples to add to what goes through a BRIR, which is stored with that delay taken out.
+pub fn BearData.delay(d: BearData, v: u64, speaker: u64, ear: u64) -> f64 { d.delays[(v * d.speakers() + speaker) * 2 + ear].to_f64() }
+
+/// The delays in samples, for the left and right ear, of the path that takes a sound with these gains to its virtual
+/// loudspeakers without decorrelation: the mean of the loudspeakers' delays weighted by the gains, plus the delay of the
+/// decorrelation filters. A silent sound gets the delays of the front loudspeaker.
+pub fn BearData.direct_delays(d: BearData, gains: [f64], v: u64) -> (f64, f64) {
+    let sum: f64 = 0.0
+    let left: f64 = 0.0
+    let right: f64 = 0.0
+    for i in 0..gains.len() {
+        sum += gains[i]
+        left += d.delay(v, i, 0) * gains[i]
+        right += d.delay(v, i, 1) * gains[i]
+    }
+    let wait = d.decorrelation_delay.to_f64()
+    if sum > 1e-6 { return (left / sum + wait, right / sum + wait) }
+    (d.delay(v, d.front, 0) + wait, d.delay(v, d.front, 1) + wait)
+}
+
+/// What to multiply the gains of an object (the direct gains of all loudspeakers, then the diffuse gains) by so that its
+/// level does not depend on how its loudspeakers' BRIRs add up: the level expected if the BRIRs added as unrelated
+/// signals, over the level they really give. The delays are the object's `direct_delays`.
+pub fn BearData.compensation(d: BearData, gains: [f64], delay_left: f64, delay_right: f64, v: u64) -> f64 {
+    if !d.has_compensation() { return 1.0 }
+    let n = d.speakers() * 2
+    let expected: f64 = 0.0
+    let real: f64 = 0.0
+    // Most gains are 0, and only the others count
+    let used: [u64; 96] = [0; 96]
+    let uses: u64 = 0
+    for i in 0..n {
+        if gains[i] != 0.0 {
+            used[uses] = i
+            uses += 1
+        }
+    }
+    for ear in 0..2 {
+        for u in 0..uses { expected += gains[used[u]] * gains[used[u]] * d.factor(0, v, used[u], used[u], ear) }
+        // The factors exist for whole delays of the direct path; mix those on each side of the real delay
+        let delay = ((if ear == 0 { delay_left } else { delay_right }) - d.decorrelation_delay.to_f64()).clamp(0.0, (d.factor_delays - 1).to_f64())
+        let whole = std.num.min(delay.to_u64(), d.factor_delays - 2)
+        for sample in whole..whole + 2 {
+            let p = 1.0 - (delay - sample.to_f64()).abs()
+            for a in 0..uses {
+                let sum: f64 = 0.0
+                for b in 0..uses { sum += gains[used[b]] * d.factor(sample, v, used[a], used[b], ear) }
+                real += p * gains[used[a]] * sum
+            }
+        }
+    }
+    level_ratio(expected, real)
+}
+
+/// `compensation` for a bed channel, which has no diffuse part and whose level therefore does not depend on its delay.
+pub fn BearData.bed_compensation(d: BearData, gains: [f64], v: u64) -> f64 {
+    if !d.has_compensation() { return 1.0 }
+    let expected: f64 = 0.0
+    let real: f64 = 0.0
+    for ear in 0..2 {
+        for i in 0..gains.len() {
+            if gains[i] == 0.0 { continue }
+            expected += gains[i] * gains[i] * d.factor(0, v, i, i, ear)
+            let sum: f64 = 0.0
+            for j in 0..gains.len() {
+                if gains[j] != 0.0 { sum += gains[j] * d.factor(0, v, i, j, ear) }
+            }
+            real += gains[i] * sum
+        }
+    }
+    level_ratio(expected, real)
+}
+
+priv fn level_ratio(expected_power: f64, real_power: f64) -> f64 {
+    // Rounding can leave a silent sound with a power just below zero, which must not become NaN
+    let real = real_power.max(0.0).sqrt()
+    if real < 1e-6 { 1.0 } else { expected_power.max(0.0).sqrt() / real }
+}
+
+@inline
+pub fn BearData.factor(d: BearData, delay: u64, v: u64, i: u64, j: u64, ear: u64) -> f64 {
+    let n = d.speakers() * 2
+    d.factors[(((delay * d.views.len() + v) * n + i) * n + j) * 2 + ear].to_f64()
+}

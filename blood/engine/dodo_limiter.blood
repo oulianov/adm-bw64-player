@@ -1,0 +1,70 @@
+// Port of the C# player's DodoLimiter.cs.
+namespace ear
+
+/// Samples the limiter's output is late by: its look-ahead, which is also the length of its sub-blocks.
+priv const DODO_LIMITER_DELAY: u64 = 32
+
+/// The output stage of the Dodo mode: a limiter that sees one sub-block of 32 samples ahead, then a hard clip at full
+/// scale. Both ears share one gain. The gain drops at once when a peak is coming and is brought in smoothly over the
+/// sub-block before it; it comes back in two stages, a quick one for the last decibel and a half and a slow one for
+/// anything deeper, so long loud passages are turned down steadily instead of pumping.
+priv struct DodoLimiter {
+    held_left: Vec<f32>
+    held_right: Vec<f32>
+    /// Targets of the last three sub-blocks: the quick recovery waits for all of them
+    recent: [f32; 3] = [1.0, 1.0, 1.0]
+    recent_at: u64 = 0
+    previous_peak: f32 = 0.0
+    gain: f32 = 1.0
+    slow: f32 = 1.0
+    fast: f32 = 1.0
+}
+
+pub fn DodoLimiter.new() -> DodoLimiter { DodoLimiter { held_left: Vec.filled(DODO_LIMITER_DELAY, 0.0), held_right: Vec.filled(DODO_LIMITER_DELAY, 0.0) } }
+
+/// Limit both ears together, in place. The samples are those of the left ear, then as many of the right ear, a multiple of
+/// the delay.
+pub fn DodoLimiter.process(mut l: DodoLimiter, tuning: DodoLimiting, mut samples: [f32]) {
+    let window = tuning.window.view_of()
+    let length = samples.len() / 2
+    let at: u64 = 0
+    while at < length {
+        let peak: f32 = 0.0
+        for i in at..at + DODO_LIMITER_DELAY { peak = peak.max(samples[i].abs().max(samples[length + i].abs())) }
+        // The samples about to come out are the previous sub-block: the gain has to suit both it and the new one
+        let loudest = peak.max(l.previous_peak)
+        l.previous_peak = peak
+        let previous_gain = l.gain
+
+        let level = l.slow * loudest
+        let target: f32 = if 1.0 < level { 1.0 / level } else { 1.0 }
+        let lowest_recent = target.min(l.recent[0]).min(l.recent[1].min(l.recent[2]))
+        l.recent[l.recent_at] = target
+        l.recent_at = (l.recent_at + 1) % 3
+
+        let needed = target * l.slow
+        let follower = target
+        if needed < l.gain {
+            l.fast = target
+            l.gain = needed
+        } else {
+            l.fast = l.fast * tuning.fast_release + (lowest_recent - lowest_recent * tuning.fast_release)
+            let recovered = l.slow * l.fast
+            if l.gain < recovered { l.gain = needed.min(recovered) }
+            follower = l.fast
+        }
+        // The slow gain takes over whatever the quick one does beyond the knee, and lets go slowly
+        l.slow = if follower < tuning.knee { l.slow * tuning.slow_build + l.slow * follower / tuning.knee * (1.0 - tuning.slow_build) } else { 1.0 - tuning.slow_recover + l.slow * tuning.slow_recover }
+
+        for i in 0..DODO_LIMITER_DELAY {
+            let mix = l.gain * window[i] + previous_gain * window[DODO_LIMITER_DELAY - 1 - i]
+            let out_left = l.held_left[i] * mix
+            let out_right = l.held_right[i] * mix
+            l.held_left[i] = samples[at + i]
+            l.held_right[i] = samples[length + at + i]
+            samples[at + i] = out_left.clamp(-1.0, 1.0)
+            samples[length + at + i] = out_right.clamp(-1.0, 1.0)
+        }
+        at += DODO_LIMITER_DELAY
+    }
+}

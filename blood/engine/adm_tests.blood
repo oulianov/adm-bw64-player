@@ -1,0 +1,233 @@
+// The ADM reader against the reference renderer: the adm_*.json fixtures hold what its parser and item selection make of
+// the adm_*.xml documents. What the reference does not do is checked against values written by hand.
+namespace ear
+
+priv fn common_definitions() -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    std.bytes.of_str(read_file("../src/AdmBw64Player.Core/Ear/Resources/2094_common_definitions.xml")?)
+}
+
+/// A chna chunk with these rows: track number, UID, track or channel format, pack.
+priv fn chna_of(rows: Vec<(u64, str, str, str)>) -> Vec<u8> fails { Error } {
+    let ids: Vec<media.spatial.AudioId> = []
+    for r in rows { ids.push(media.spatial.AudioId { track_index: r.0.to_u16(), uid: r.1.clone(), track_ref: r.2.clone(), pack_ref: r.3.clone() }) }
+    media.spatial.write_chna(media.spatial.ChnaChunk { num_tracks: rows.len().to_u16(), num_uids: rows.len().to_u16(), audio_ids: ids }) catch { _ => fail Error.BadData }
+}
+
+priv fn text_at(v: std.json.Value, i: u64) -> str fails { Error } { need(nth(v, i)?.as_str())? }
+
+/// The scene of a fixture, with changes to its document.
+priv fn fixture_scene(name: str, edits: Vec<(str, str)>) -> Scene needs { std.sys.Fs } fails { Error, AdmError } {
+    let expected = fixture("adm_$name")?
+    let rows: Vec<(u64, str, str, str)> = []
+    let table = field(expected, "chna")?
+    for i in 0..table.len() {
+        let row = nth(table, i)?
+        rows.push((num(row, 0)?.to_u64(), text_at(row, 1)?, text_at(row, 2)?, text_at(row, 3)?))
+    }
+    let document = if name == "chna_common" { "" } else { read_file("$FIXTURES/adm_$name.xml")? }
+    for e in edits { document = document.replace(e.0, e.1) }
+    Scene.load(std.bytes.of_str(document), chna_of(rows)?, common_definitions()?, number(expected, "channels")?.to_u64(), 48000, 0)?
+}
+
+priv fn same_number(actual: Option<f64>, expected: std.json.Value, what: str) needs { std.test.Asserts } {
+    if expected.is_null() { std.test.assert_msg(actual is .None || (actual ?? 0.0) > 1e300, what) } else { near(actual ?? std.f64.NAN, expected.as_f64() ?? std.f64.NAN, 1e-9, what) }
+}
+
+test "the same items are selected as by the reference" {
+    provide { std.sys.Host } {
+        for name in ["scene", "programmes", "no_programme", "chna_formats", "chna_common", "timing"] {
+            let expected = fixture("adm_$name")?
+            let scene = fixture_scene(name, [])?
+            let items = field(expected, "items")?
+            std.test.assert_eq("$name: items", scene.items.len(), items.len())
+            for i in 0..items.len() {
+                let e = nth(items, i)?
+                let what = "$name item $i"
+                match scene.items[i] {
+                    .Object { channel, blocks } => {
+                        assert field(e, "type")?.as_str_view() == .Some("objects")
+                        std.test.assert_eq(what, channel, number(e, "channel")?.to_u64())
+                        let rows = field(e, "blocks")?
+                        std.test.assert_eq("$what blocks", blocks.len(), rows.len())
+                        for b in 0..rows.len() {
+                            let row = nth(rows, b)?
+                            let m = blocks[b].metadata
+                            near(blocks[b].start ?? 0.0, number(row, "start")?, 1e-9, "$what start")
+                            let end: Option<f64> = if blocks[b].duration is .Some(length) { .Some((blocks[b].start ?? 0.0) + length) } else { .None }
+                            same_number(end, field(row, "end")?, "$what end")
+                            same_number(blocks[b].interpolation, field(row, "interpolationLength")?, "$what interpolation")
+                            assert field(row, "cartesian")?.as_bool() == .Some(m.cartesian)
+                            let actual = if m.cartesian { [m.cube.x, m.cube.y, m.cube.z] } else { [m.polar.azimuth, m.polar.elevation, m.polar.distance] }
+                            for n in 0..3 { near(actual[n], num(field(row, "position")?, n)?, 0.0, "$what position") }
+                            near(m.width, number(row, "width")?, 0.0, "$what width")
+                            near(m.height, number(row, "height")?, 0.0, "$what height")
+                            near(m.depth, number(row, "depth")?, 0.0, "$what depth")
+                            near(m.gain, number(row, "gain")?, 1e-9, "$what gain")
+                            near(m.diffuse, number(row, "diffuse")?, 0.0, "$what diffuse")
+                        }
+                    },
+                    .Bed { channel, metadata } => {
+                        assert field(e, "type")?.as_str_view() == .Some("speakers")
+                        std.test.assert_eq(what, channel, number(e, "channel")?.to_u64())
+                        let labels = field(e, "labels")?
+                        std.test.assert_eq("$what labels", metadata.labels.len(), labels.len())
+                        for l in 0..labels.len() { std.test.assert_eq_str(what, metadata.labels[l], text_at(labels, l)?) }
+                        same_number(metadata.low_pass, field(e, "lowPass")?, "$what low pass")
+                        same_number(metadata.high_pass, field(e, "highPass")?, "$what high pass")
+                        std.test.assert_eq_str(what, metadata.pack ?? "", field(e, "pack")?.as_str() ?? "")
+                        let p = metadata.position
+                        let axes = field(e, if p.cartesian { "cartesian" } else { "polar" })?
+                        let values = [p.a, p.b, p.c]
+                        let bounds = [p.a_bounds, p.b_bounds, p.c_bounds]
+                        for n in 0..3 {
+                            near(values[n], num(nth(axes, n)?, 0)?, 0.0, "$what position")
+                            same_number(bounds[n].min, nth(nth(axes, n)?, 1)?, "$what lower bound")
+                            same_number(bounds[n].max, nth(nth(axes, n)?, 2)?, "$what upper bound")
+                        }
+                        let edges = field(e, "edgeLock")?
+                        assert p.screen_edge_lock == !(nth(edges, 0)?.is_null() && nth(edges, 1)?.is_null())
+                    },
+                    .Hoa { channels, metadata } => {
+                        assert field(e, "type")?.as_str_view() == .Some("hoa")
+                        std.test.assert_eq("$what channels", channels.len(), field(e, "channels")?.len())
+                        for c in 0..channels.len() {
+                            near(channels[c].to_f64(), num(field(e, "channels")?, c)?, 0.0, what)
+                            near(metadata.orders[c].to_f64(), num(field(e, "orders")?, c)?, 0.0, what)
+                            near(metadata.degrees[c].to_f64(), num(field(e, "degrees")?, c)?, 0.0, what)
+                        }
+                        let label = match metadata.normalization { .Sn3d => "SN3D", .N3d => "N3D", .FuMa => "FuMa" }
+                        std.test.assert_eq_str(what, label, field(e, "normalization")?.as_str() ?? "")
+                    },
+                }
+            }
+            let names = field(expected, "names")?
+            for n in 0..names.len() { std.test.assert_eq_str("$name channel $n", scene.names[n], nth(names, n)?.as_str() ?? "Channel ${n + 1}") }
+        }
+    }
+}
+
+priv fn bed_of(scene: Scene, pack: str, expected: Vec<(str, f64, f64)>) needs { std.test.Asserts } {
+    for i in 0..expected.len() {
+        let .Bed { channel, metadata } = scene.items[i] else {
+            std.test.fail_msg("item $i is no bed channel")
+            continue
+        }
+        std.test.assert_eq("channel", channel, i)
+        std.test.assert_eq_str("pack", metadata.pack ?? "", pack)
+        let label = metadata.labels[0].clone()
+        std.test.assert_eq_str("label", label[(label.rfind(":") catch { _ => 0 }) + 1..], expected[i].0)
+        near(metadata.position.a, expected[i].1, 0.0, "azimuth $i")
+        near(metadata.position.b, expected[i].2, 0.0, "elevation $i")
+        assert (metadata.low_pass == .Some(120.0)) == (expected[i].0 == "LFE")
+    }
+}
+
+test "Atmos beds become the packs of the common definitions" {
+    provide { std.sys.Host } {
+        let top = fixture_scene("dodo_712", [])?
+        std.test.assert_eq("items", top.items.len(), 12)
+        bed_of(top, "AP_00010016", [("M+030", 30.0, 0.0), ("M-030", -30.0, 0.0), ("M+000", 0.0, 0.0), ("LFE", 0.0, -30.0), ("M+090", 90.0, 0.0), ("M-090", -90.0, 0.0), ("M+135", 135.0, 0.0), ("M-135", -135.0, 0.0), ("U+090", 90.0, 30.0), ("U-090", -90.0, 30.0)])
+        std.test.assert_eq_str("name", top.names[0], "RoomCentricLeft")
+        std.test.assert_eq_str("name", top.names[11], "Synth Pad")
+        // The objects keep their Cartesian positions and Dolby's private elements are skipped
+        let .Object { channel, blocks } = top.items[11] else { fail Error.BadData }
+        assert channel == 11 && blocks.len() == 1 && blocks[0].metadata.cartesian
+        assert blocks[0].metadata.cube == Vec3.of(0.25, -0.4, 1.0)
+        assert blocks[0].start == .Some(0.0) && blocks[0].duration == .Some(90.0) && blocks[0].interpolation == .Some(0.0)
+
+        let sides = fixture_scene("dodo_71", [])?
+        bed_of(sides, "AP_0001000f", [("M+030", 30.0, 0.0), ("M-030", -30.0, 0.0), ("M+000", 0.0, 0.0), ("LFE", 0.0, -30.0), ("M+090", 90.0, 0.0), ("M-090", -90.0, 0.0), ("M+135", 135.0, 0.0), ("M-135", -135.0, 0.0)])
+        let spellings: Vec<Vec<(str, str)>> = [[], [("SideSurround", "Surround"), ("RC_Lss", "RC_Ls"), ("RC_Rss", "RC_Rs")]]
+        for edits in spellings {
+            let small = fixture_scene("dodo_51", edits)?
+            bed_of(small, "AP_00010003", [("M+030", 30.0, 0.0), ("M-030", -30.0, 0.0), ("M+000", 0.0, 0.0), ("LFE", 0.0, -30.0), ("M+110", 110.0, 0.0), ("M-110", -110.0, 0.0)])
+        }
+        // A bed with a channel nobody knows keeps its own positions
+        let odd = fixture_scene("dodo_51", [("RoomCentricLeftSideSurround", "Balcony"), ("RC_Lss", "BAL")])?
+        let .Bed { metadata, .. } = odd.items[4] else { fail Error.BadData }
+        assert metadata.position.cartesian && metadata.position.a == -1.0 && metadata.labels == ["BAL"] && metadata.pack == .Some("AP_00011001")
+    }
+}
+
+test "a plain WAVE becomes loudspeaker channels" {
+    provide { std.sys.Host } {
+        let common = common_definitions()?
+        let cases: Vec<(u64, u32, str, str)> = [
+            (1, 0, "M+000", "AP_00010001")
+            (2, 0, "M+030 M-030", "AP_00010002")
+            (6, 0, "M+030 M-030 M+000 LFE1 M+110 M-110", "AP_00010003")
+            (8, 0, "M+030 M-030 M+000 LFE1 M+135 M-135 M+090 M-090", "AP_0001000f")
+            (10, 0, "M+030 M-030 M+000 LFE1 M+110 M-110 U+030 U-030 U+110 U-110", "AP_00010005")
+            (12, 0, "M+030 M-030 M+000 LFE1 M+135 M-135 M+090 M-090 U+045 U-045 U+135 U-135", "AP_00010017")
+            (6, 0x60f, "M+030 M-030 M+000 LFE1 M+110 M-110", "AP_00010003")
+            (8, 0x503f, "M+030 M-030 M+000 LFE1 M+110 M-110 U+030 U-030", "AP_00010004")
+            (4, 0x33, "M+030 M-030 M+110 M-110", "")
+            (3, 0xb, "M+030 M-030 LFE1", "")
+        ]
+        for c in cases {
+            let scene = Scene.load([], [], common, c.0, 44100, c.1)?
+            let labels = ""
+            for item in scene.items {
+                let .Bed { metadata, .. } = item else { fail Error.BadData }
+                if labels != "" { labels.push(" ") }
+                labels.push(metadata.labels[0])
+                std.test.assert_eq_str("pack", metadata.pack ?? "", c.3)
+                assert (metadata.low_pass == .Some(120.0)) == (metadata.labels[0] == "LFE1")
+            }
+            std.test.assert_eq_str("labels", labels, c.2)
+        }
+        let unknown: Vec<(u64, u32)> = [(9, 0), (6, 3), (2, 0x80000001)]
+        for odd in unknown {
+            let refused = try { Scene.load([], [], common, odd.0, 48000, odd.1)?; false } catch { AdmError.Unsupported { .. } => true, _ => false }
+            assert refused
+        }
+    }
+}
+
+/// A document with one object on track 1.
+priv fn object_document(object: str, inside: str, block: str, block_inside: str) -> str {
+    "<ebuCoreMain><audioFormatExtended><audioObject audioObjectID=\"AO_1001\" audioObjectName=\"Solo\"$object><audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000001</audioTrackUIDRef>$inside</audioObject><audioPackFormat audioPackFormatID=\"AP_00031001\" audioPackFormatName=\"Solo\" typeLabel=\"0003\"><audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef></audioPackFormat><audioChannelFormat audioChannelFormatID=\"AC_00031001\" audioChannelFormatName=\"Solo\" typeLabel=\"0003\"><audioBlockFormat audioBlockFormatID=\"AB_00031001_00000001\"$block><position coordinate=\"azimuth\">20</position><position coordinate=\"elevation\">10</position>$block_inside</audioBlockFormat></audioChannelFormat></audioFormatExtended></ebuCoreMain>"
+}
+
+priv fn one_block(document: str) -> Block needs { std.sys.Fs } fails { Error, AdmError } {
+    let scene = Scene.load(std.bytes.of_str(document), chna_of([(1, "ATU_00000001", "AC_00031001", "AP_00031001")])?, common_definitions()?, 1, 48000, 0)?
+    let .Object { blocks, .. } = scene.items[0] else { fail Error.BadData }
+    blocks[0]
+}
+
+test "times, gains and mutes of objects reach their blocks" {
+    provide { std.sys.Host } {
+        // 61.5 s, 1.5 s, 0.25 s and 0.125 s, first as decimals and then as sample counts at 48 kHz
+        let jump = "<jumpPosition interpolationLength=\"0.125\">1</jumpPosition>"
+        for document in [
+            object_document(" start=\"00:01:01.50000\"", "", " rtime=\"00:00:01.50000\" duration=\"00:00:00.25000\"", jump)
+            object_document(" start=\"00:01:01.24000S48000\"", "", " rtime=\"00:00:01.24000S48000\" duration=\"00:00:00.12000S48000\"", jump)
+        ] {
+            let block = one_block(document)?
+            near(block.start ?? 0.0, 63.0, 1e-9, "start")
+            near(block.duration ?? 0.0, 0.25, 1e-9, "duration")
+            near(block.interpolation ?? 0.0, 0.125, 1e-9, "interpolation")
+        }
+        // -6 dB on the block, 0.5 on the object and -20 dB on the object that contains it
+        let nested = object_document("", "<gain>0.5</gain>", "", "<gain gainUnit=\"dB\">-6.0</gain>").replace("</audioFormatExtended>", "<audioObject audioObjectID=\"AO_1000\" audioObjectName=\"Group\"><audioObjectIDRef>AO_1001</audioObjectIDRef><gain gainUnit=\"dB\">-20</gain></audioObject></audioFormatExtended>")
+        near(one_block(nested)?.metadata.gain, 10.0f64.pow(-0.3) * 0.05, 1e-9, "gain")
+        near(one_block(object_document("", "<mute>1</mute>", "", "<gain>0.8</gain>"))?.metadata.gain, 0.0, 0.0, "muted")
+    }
+}
+
+test "malformed metadata is refused with the element at fault" {
+    provide { std.sys.Host } {
+        let good = object_document("", "", "", "")
+        let cases: Vec<(str, str, str)> = [
+            ("</audioObject>", "", "not closed")
+            ("<position coordinate=\"azimuth\">20", "<position coordinate=\"azimuth\">200", "AB_00031001_00000001")
+            ("<position coordinate=\"azimuth\">20", "<position coordinate=\"X\">0.5", "AB_00031001_00000001")
+            ("AC_00031001</audioChannelFormatIDRef>", "AC_00031009</audioChannelFormatIDRef>", "AC_00031009")
+            ("ATU_00000001</audioTrackUIDRef>", "ATU_00000001</audioTrackUIDRef><audioTrackUIDRef>ATU_00000000</audioTrackUIDRef>", "AO_1001")
+        ]
+        for c in cases {
+            let message = try { one_block(good.replace(c.0, c.1))?; "" } catch { AdmError.Invalid { message } => message, _ => "another error" }
+            std.test.assert_msg(message.contains(c.2), "wrong message for ${c.1}: $message")
+        }
+    }
+}

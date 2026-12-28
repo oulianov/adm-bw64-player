@@ -1,0 +1,350 @@
+// The functions the worker calls. One instance of the module plays or exports one file. Functions that can fail answer
+// false or a negative number, and `engine_message` then says why.
+namespace web_engine
+
+/// What the worker does for the module: the file it reads and the file it writes, at positions in bytes.
+extern service Host {
+    fn size() -> f64 = "host_size"
+    fn read(at: f64, mut into: [u8]) -> i32 = "host_read"
+    fn write(at: f64, bytes: [u8]) -> bool = "host_write"
+}
+
+struct State {
+    data: ear.EngineData = ear.EngineData { common_definitions: [], design: [], bear: [] }
+    session: Vec<ear.Session> = []
+    export: Vec<ear.Export> = []
+    message: str = ""
+    buffer: Vec<f32> = []
+    got: u64 = 0
+    more: bool = false
+    // Where the next read and the next write are in their files, kept between calls
+    source_at: u64 = 0
+    sink_at: u64 = 0
+    sink_end: u64 = 0
+}
+
+priv fn cell(x: u64) -> std.cell.Cell<u64> { std.cell.Cell.new(x) }
+
+priv fn file_size() -> std.cell.Cell<u64> needs { Host } { std.cell.Cell.new(Host.size().to_u64()) }
+
+/// The worker's file as a source.
+layer Source.Host(at: u64): media.io.Source needs { Host } {
+    let pos: std.cell.Cell<u64> = cell(at)
+    let end: std.cell.Cell<u64> = file_size()
+    fn read_some(max_bytes: u64, mut into: std.bytes.Bytes) -> u64 fails { media.core.Error } {
+        let take = std.num.min(max_bytes, std.num.min(end.get() - std.num.min(pos.get(), end.get()), 1_048_576))
+        if take == 0 { return 0 }
+        let part: Vec<u8> = Vec.filled(take, 0)
+        let got = Host.read(pos.get().to_f64(), mut part)
+        if got < 0 { fail .Io }
+        into.push_bytes(part[0..got.to_u64()])
+        pos.set(pos.get() + got.to_u64())
+        got.to_u64()
+    }
+    fn seek(to: media.io.SeekFrom) -> u64 fails { media.core.Error } {
+        pos.set(media.io.resolve_seek(to, pos.get(), end.get(), end.get())?)
+        pos.get()
+    }
+    fn size() -> Option<u64> { .Some(end.get()) }
+    fn position() -> u64 { pos.get() }
+}
+
+/// Where a sink is, for the next call.
+service SinkPlace {
+    fn sink_at() -> u64
+    fn sink_end() -> u64
+}
+
+layer Sink.Host(at: u64, length: u64): media.io.Sink, SinkPlace needs { Host } {
+    let pos: std.cell.Cell<u64> = cell(at)
+    let last: std.cell.Cell<u64> = cell(length)
+    fn write_all(bytes: [u8]) fails { media.core.Error } {
+        if !Host.write(pos.get().to_f64(), bytes) { fail .Io }
+        pos.set(pos.get() + bytes.len())
+        last.set(std.num.max(last.get(), pos.get()))
+    }
+    fn seek(to: media.io.SeekFrom) -> u64 fails { media.core.Error } {
+        pos.set(media.io.resolve_seek(to, pos.get(), last.get(), std.u64.MAX)?)
+        pos.get()
+    }
+    fn flush() {}
+    fn sink_at() -> u64 { pos.get() }
+    fn sink_end() -> u64 { last.get() }
+}
+
+/// What needs the worker's files.
+enum Job {
+    Open { output: ear.Output, mode: ear.RenderMode }
+    /// Render this many samples into the state's buffer.
+    Read { samples: u64 }
+    Export { format: ear.ExportFormat }
+    Step
+}
+
+/// Do a job with the worker's files at hand. What goes wrong ends up in the state's message.
+priv fn run(mut s: State, job: Job) -> bool needs { Host } {
+    provide { Source.Host(s.source_at), Sink.Host(s.sink_at, s.sink_end) } {
+        let message = work(mut s, job) catch {
+            ear.AdmError.Invalid { message } | ear.AdmError.Unsupported { message } => message,
+        }
+        s.source_at = media.io.Source.position()
+        s.sink_at = SinkPlace.sink_at()
+        s.sink_end = SinkPlace.sink_end()
+        s.message = message
+        s.message == ""
+    }
+}
+
+/// Answers nothing when all went well.
+priv fn work(mut s: State, job: Job) -> str needs { media.io.Source, media.io.Sink } fails { ear.AdmError } {
+    match job {
+        .Open { output, mode } => {
+            s.session = []
+            s.session.push(ear.Session.open(s.data, output, mode)?)
+        },
+        .Read { samples } => {
+            if s.buffer.len() != samples { s.buffer = Vec.filled(samples, 0.0) }
+            s.got = s.session[0].read(mut s.buffer)?
+        },
+        .Export { format } => {
+            let .Some(session) = s.session.try_pop() else { return "There is nothing to export." }
+            s.export.push(ear.Export.start(session, format)?)
+        },
+        .Step => s.more = s.export[0].step()?,
+    }
+    ""
+}
+
+@export("engine_new")
+pub fn engine_new() -> u64 { std.hot.box_new<State>(State {}) }
+
+/// Add a file of the filters of the Dodo and Apap render modes, before a file is opened.
+@export("engine_filter")
+pub fn engine_filter(handle: u64, name: [u8], contents: [u8]) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.data.filters.push(ear.FilterFile { name: std.text.from_utf8_lossy(name), contents: contents.to_vec() })
+}
+
+/// The numbers of the render modes there are filters for, of which as many are written as fit. Answers how many there are.
+@export("engine_modes")
+pub fn engine_modes(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let modes = s.data.modes()
+    for i in 0..std.num.min(modes.len(), out.len()) { out[i] = modes[i].number().to_u8() }
+    modes.len().to_u32()
+}
+
+/// Open the worker's file. `output` and `mode` are positions in the lists of outputs and render modes.
+@export("engine_open")
+pub fn engine_open(handle: u64, common: [u8], design: [u8], bear: [u8], output: u32, mode: u32) -> bool needs { Host } {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.data.common_definitions = common.to_vec()
+    s.data.design = design.to_vec()
+    s.data.bear = bear.to_vec()
+    run(mut s, Job.Open { output: ear.OUTPUTS[output.to_u64()].clone(), mode: ear.RENDER_MODES[mode.to_u64()] })
+}
+
+priv fn copy(from: [u8], mut out: [u8]) -> u32 {
+    let count = std.num.min(from.len(), out.len())
+    for i in 0..count { out[i] = from[i] }
+    from.len().to_u32()
+}
+
+/// Why the last call failed, or the notice of the output that is played. Answers the length of the text, of which as
+/// much is copied as there is room for.
+@export("engine_message")
+pub fn engine_message(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let text = s.message.clone()
+    if text == "" && s.session.len() > 0 { text = s.session[0].notice.clone() }
+    let len = out.len()
+    copy(std.bytes.of_str(text), mut out[0..len])
+}
+
+/// A chunk of the file, like "axml". Answers its length, or 0 when the file has none.
+@export("engine_chunk")
+pub fn engine_chunk(handle: u64, name: [u8], mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if s.session.is_empty() { return 0 }
+    let .Some(data) = s.session[0].file.chunk(std.text.from_utf8_lossy(name)) else { return 0 }
+    let whole = data.to_vec()
+    let len = out.len()
+    copy(whole, mut out[0..len])
+}
+
+/// The file's sample rate, channels, length in samples, bits per sample, whether those are floating point, and its
+/// channel mask.
+@export("engine_info")
+pub fn engine_info(handle: u64, mut out: [f64]) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if s.session.is_empty() || out.len() < 6 { return false }
+    let file = s.session[0].file
+    out[0] = file.sample_rate.to_f64()
+    out[1] = file.channels.to_f64()
+    out[2] = file.length.to_f64()
+    out[3] = file.bits().to_f64()
+    out[4] = if file.is_float() { 1.0 } else { 0.0 }
+    out[5] = file.mask.to_f64()
+    true
+}
+
+/// Render the next samples, with the channels of the output interleaved. Answers how many samples per channel there
+/// were before the end, or -1 when the file could not be read.
+@export("engine_read")
+pub fn engine_read(handle: u64, mut out: [f32]) -> i32 needs { Host } {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return -1 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if s.session.is_empty() { return -1 }
+    if !run(mut s, Job.Read { samples: out.len() }) { return -1 }
+    for i in 0..out.len() { out[i] = s.buffer[i] }
+    s.got.to_i32()
+}
+
+@export("engine_seek")
+pub fn engine_seek(handle: u64, sample: f64) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    for session in mut s.session { session.seek(sample.max(0.0).to_u64()) }
+}
+
+@export("engine_position")
+pub fn engine_position(handle: u64) -> f64 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0.0 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if s.session.is_empty() { 0.0 } else { s.session[0].position().to_f64() }
+}
+
+/// Render to another output from now on, and with another renderer when that is binaural. Answers its number of channels,
+/// or 0 when it cannot be rendered to.
+@export("engine_output")
+pub fn engine_output(handle: u64, output: u32, mode: u32) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if s.session.is_empty() { return 0 }
+    s.message = ""
+    s.session[0].set_output(s.data, ear.OUTPUTS[output.to_u64()], ear.RENDER_MODES[mode.to_u64()]) catch {
+        ear.AdmError.Invalid { message } | ear.AdmError.Unsupported { message } => {
+            s.message = message
+            return 0
+        },
+    }
+    s.session[0].channels().to_u32()
+}
+
+/// What each channel of an output adds to the left and to the right of a device with two channels.
+@export("engine_fold")
+pub fn engine_fold(output: u32, mut out: [f32]) {
+    let gains = ear.OUTPUTS[output.to_u64()].fold()
+    for c in 0..std.num.min(gains.len(), out.len() / 2) {
+        out[2 * c] = gains[c][0]
+        out[2 * c + 1] = gains[c][1]
+    }
+}
+
+/// Where the listener's head is turned, in degrees to the left and up.
+@export("engine_head")
+pub fn engine_head(handle: u64, yaw: f64, pitch: f64) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    for session in mut s.session { session.head = ear.Rotation.of_head(yaw, pitch) }
+}
+
+/// Change an item of the scene, as numbers in the form `ear.Edit.of_numbers` reads.
+@export("engine_edit")
+pub fn engine_edit(handle: u64, item: u32, numbers: [f64]) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    for session in mut s.session {
+        if item.to_u64() < session.items.len() { session.edit(item.to_u64(), ear.Edit.of_numbers(numbers)) }
+    }
+}
+
+/// Which channels of the file are played: for each, 1 when it is muted and 2 when it is soloed.
+@export("engine_listen")
+pub fn engine_listen(handle: u64, channels: [u8]) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    for session in mut s.session {
+        for c in 0..std.num.min(channels.len(), session.muted.len()) {
+            session.muted[c] = (channels[c] & 1) != 0
+            session.solo[c] = (channels[c] & 2) != 0
+        }
+    }
+}
+
+/// The loudest sample of each of the file's channels in the block that was read last.
+@export("engine_levels")
+pub fn engine_levels(handle: u64, mut out: [f32]) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if s.session.is_empty() { return }
+    for c in 0..std.num.min(out.len(), s.session[0].levels.len()) { out[c] = s.session[0].levels[c] }
+}
+
+/// Start to write the file (0) or the output as a WAVE of 24 bits (1), of floating point samples (2) or as a FLAC (3).
+/// The module can only export from then on.
+@export("engine_export")
+pub fn engine_export(handle: u64, format: u32) -> bool needs { Host } {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let kind = match format {
+        0 => ear.ExportFormat.Adm,
+        1 => ear.ExportFormat.Wave24,
+        2 => ear.ExportFormat.WaveFloat,
+        _ => ear.ExportFormat.Flac,
+    }
+    run(mut s, Job.Export { format: kind })
+}
+
+/// Write the next part. Answers how much is done, from 0 to 1, 2 when the file is complete, and -1 when it failed.
+@export("engine_export_step")
+pub fn engine_export_step(handle: u64) -> f64 needs { Host } {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return -1.0 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if s.export.is_empty() || !run(mut s, Job.Step) { return -1.0 }
+    if s.more { s.export[0].progress() } else { 2.0 }
+}
+
+/// Of a complete render: loudness in LUFS and true peak in dBTP (-1000 when not measured), and how many samples were too
+/// loud for the format.
+@export("engine_export_report")
+pub fn engine_export_report(handle: u64, mut out: [f64]) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if s.export.is_empty() || out.len() < 3 { return }
+    out[0] = s.export[0].loudness() ?? -1000.0
+    out[1] = s.export[0].true_peak() ?? -1000.0
+    out[2] = s.export[0].clipped.to_f64()
+}
+
+/// The piece the player opens with, which another instance of the module reads through its worker as if it were a file.
+@export("demo_new")
+pub fn demo_new(common: [u8]) -> u64 {
+    let song = demo.Song.new(common) catch { _ => return 0 }
+    std.hot.box_new<demo.Song>(move song)
+}
+
+@export("demo_size")
+pub fn demo_size(handle: u64) -> f64 {
+    let .Some(song) = std.hot.try_box_take<demo.Song>(handle) else { return 0.0 }
+    defer { std.hot.box_put<demo.Song>(handle, move song) }
+    song.size().to_f64()
+}
+
+/// Bytes from a position on. Answers how many there were.
+@export("demo_read")
+pub fn demo_read(handle: u64, at: f64, mut out: [u8]) -> u32 {
+    let .Some(song) = std.hot.try_box_take<demo.Song>(handle) else { return 0 }
+    defer { std.hot.box_put<demo.Song>(handle, move song) }
+    let part = std.bytes.Bytes.new()
+    let got = song.read(at.to_u64(), out.len(), mut part)
+    let len = out.len()
+    copy(part.view_of(), mut out[0..len])
+    got.to_u32()
+}

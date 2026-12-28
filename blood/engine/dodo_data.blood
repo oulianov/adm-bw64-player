@@ -1,0 +1,335 @@
+// Port of the C# player's DodoFile.cs and DodoData.cs: the tuning of the Dodo render mode, as dodo.json holds it.
+namespace ear
+
+/// Bands of the hybrid filterbank: 16 sub-bands of the three lowest QMF bands, then QMF bands 3 to 63.
+priv const DODO_BANDS: u64 = 77
+/// Room for a number per band, in steps of four. Complex numbers per band are kept as that many real parts, then the
+/// imaginary parts, and those of a pair of ears as the left ear's, then the right ear's.
+priv const DODO_WIDTH: u64 = 80
+/// Number of functions of the direction the head filters are a weighted sum of.
+priv const DODO_DIRECTIONS: u64 = 36
+priv const DODO_LINES: u64 = 4
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct DodoFile {
+    format: str
+    sample_rate: u64
+    head: DodoHead
+    /// In the order of the renderer's own mode numbers: off, near, far, mid
+    rooms: Vec<DodoRoom>
+    reverb: DodoReverb
+    /// Gain of the LFE per band, the same for both ears
+    lfe: Vec<f32>
+    /// Cube positions of the loudspeakers of a bed
+    bed_positions: Vec<Vec<f32>>
+    size: DodoSize
+    decorrelator: DodoDecorrelation
+    limiter: DodoLimiting
+    filterbank: DodoFilters
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct DodoHead {
+    distance_factor: f32
+    loudness_correction: f32
+    /// The near mode has no distance: no level loss, no reverb
+    near_is_dry: bool
+    /// Half the distance between the ears in metres: for the delay, its part around the head, the level, and its part
+    /// around the head
+    radius_delay: f32
+    radius_delay_around: f32
+    radius_gain: f32
+    radius_gain_around: f32
+    /// Extra path to each ear around the head, in head diameters, as weights of the direction functions
+    around_left: Vec<f32>
+    around_right: Vec<f32>
+    /// The phase of the later ear grows from band to band. Per band, 1 takes the next of the steps (radians per sample of
+    /// delay), 0 repeats the last step, 2 keeps the phase of the band before.
+    phase_codes: Vec<u64>
+    phase_steps: Vec<f32>
+    /// Per direction function, the complex gain of each band
+    left: Vec<Vec<Vec<f32>>>
+    right: Vec<Vec<Vec<f32>>>
+}
+
+/// The room of one render mode: where positions of the Atmos cube land, and how far away that is.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct DodoRoom {
+    mode: str
+    /// Bounds of the room, in the units positions are scaled to
+    front_min: f32
+    front_max: f32
+    left_min: f32
+    left_max: f32
+    up_min: f32
+    up_max: f32
+    /// Metres per unit of scaled position, and its inverse
+    distance_scale: f32
+    inverse_distance_scale: f32
+    /// What a cube coordinate is multiplied by, per axis
+    left_scale: f32
+    up_scale: f32
+    front_scale: f32
+    /// Closer than this, a source loses its direction
+    min_distance: f32
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct DodoReverb {
+    /// The all-pass filters the reverb's input goes through, with delays in slots of the filterbank
+    allpass: Vec<DodoAllpass>
+    /// Bands the reverb works in, from the lowest
+    bands: u64
+    /// Delay of each of the four lines, and where the output is read, in slots
+    line_delays: Vec<u64>
+    output_delay: u64
+    /// From line (row) to line (column)
+    feedback: Vec<Vec<f32>>
+    /// Per line, the complex gain of each band around the loop
+    line_gains: Vec<Vec<Vec<f32>>>
+    /// Per line, its output filter times its way to each ear
+    to_left: Vec<Vec<Vec<f32>>>
+    to_right: Vec<Vec<Vec<f32>>>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DodoAllpass {
+    delay: u64
+    coefficient: f32
+}
+
+/// How objects with a size are handed to loudspeakers around the room, see dodo_spread.blood.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct DodoSize {
+    /// Where these loudspeakers are: x from the left, y from the front, z from the floor, all 0 to 1
+    speakers: Vec<Vec<f32>>
+    decorrelation: Vec<DodoFeed>
+    constants: DodoSizeConstants
+    /// Pairs of a size asked for and the size that counts, between which the latter is linear
+    map: Vec<Vec<f32>>
+    /// Per wall (left, right, front, back, ceiling), how much each loudspeaker is on it
+    walls: Vec<Vec<f32>>
+    /// How an object spreads along x and y: per position, per size, a value for each loudspeaker
+    along_x: Vec<Vec<Vec<f32>>>
+    along_y: Vec<Vec<Vec<f32>>>
+    /// And along z: per height, per size, a value for the floor and one for the ceiling
+    up: Vec<Vec<Vec<f32>>>
+}
+
+/// Which output of the decorrelator is added to what a loudspeaker is handed (-1 for none), and with which sign.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DodoFeed {
+    output: i64
+    sign: f32
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct DodoSizeConstants {
+    threshold: f32
+    feed_gain: f32
+    emphasis: f32
+    emphasis_floor: f32
+    smallest_gain: f32
+    smallest_size: f32
+    steady_exponent: f32
+    steady_up_to: f32
+    exponent_at_zero: f32
+    exponent_slope: f32
+    steepness: f32
+    reach: f32
+    ceiling_gain: f32
+    inside_under: f32
+    inside_factor: f32
+    scale: f32
+    smallest_norm: f32
+    largest_size: f32
+    size_steps: f32
+    log_a: f32
+    log_b: f32
+    log_c: f32
+    exp_a: f32
+    exp_b: f32
+    exp_c: f32
+}
+
+/// The decorrelator, see dodo_decorrelator.blood. Lengths are in samples.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct DodoDecorrelation {
+    block: u64
+    pre_delay: u64
+    all_pass_delays: Vec<u64>
+    fast_pole: f32
+    slow_pole: f32
+    high_pass_pole: f32
+    release_pole: f32
+    /// Per all-pass stage, the coefficient of each of the four lanes
+    coefficients: Vec<Vec<f32>>
+}
+
+/// The output limiter, see dodo_limiter.blood: smoothing factors per sub-block, the knee, and the crossfade of a gain
+/// change over a sub-block.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct DodoLimiting {
+    slow_build: f32
+    slow_recover: f32
+    fast_release: f32
+    knee: f32
+    window: Vec<f32>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct DodoFilters {
+    qmf_prototype: Vec<f32>
+    hybrid8: Vec<f32>
+    hybrid4: Vec<f32>
+    /// Where each of the 16 hybrid bands comes from
+    hybrid_bands: Vec<DodoHybridBand>
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct DodoHybridBand {
+    qmf_band: u64
+    sub_band: u64
+    conjugated: bool
+}
+
+/// The tuning, with its larger tables as the renderer works with them.
+pub struct DodoData {
+    /// The only sample rate the tuning is for.
+    pub sample_rate: u64
+    priv head: DodoHead
+    /// Per direction function, the gains of both ears
+    priv head_gains: Vec<f32>
+    priv rooms: Vec<DodoRoom>
+    priv reverb: DodoReverb
+    /// From line (row) to line (column)
+    priv feedback: Vec<f32>
+    /// Per line, a complex gain per band
+    priv line_gains: Vec<f32>
+    /// Per ear and line, a complex gain per band
+    priv to_ears: Vec<f32>
+    priv lfe: Vec<f32>
+    priv bed_positions: Vec<Vec3>
+    priv size: DodoSize
+    priv size_speakers: Vec<Vec3>
+    priv along_x: Vec<f32>
+    priv along_y: Vec<f32>
+    priv up: Vec<f32>
+    priv walls: Vec<f32>
+    priv decorrelator: DodoDecorrelation
+    /// Per all-pass stage, the coefficient of each lane
+    priv coefficients: Vec<f32>
+    priv limiter: DodoLimiting
+    priv filterbank: DodoFilters
+}
+
+/// Read the tuning from the filter files.
+pub fn DodoData.load(files: Vec<FilterFile>) -> DodoData fails { Error } {
+    let .Some(json) = filter_file(files, "dodo.json") else { fail Error.BadData }
+    let file = std.json.decode_bytes<DodoFile>(json) catch { _ => fail Error.BadData }
+    let head = file.head
+    let reverb = file.reverb
+    let size = file.size
+    let decorrelator = file.decorrelator
+    let filterbank = file.filterbank
+    let steps: u64 = 0
+    for code in head.phase_codes {
+        if code > 2 { fail Error.BadData }
+        if code == 1 { steps += 1 }
+    }
+    let modes: [str; 4] = ["off", "near", "far", "mid"]
+    let good = file.format == "admbw64-player/dodo/1" && file.sample_rate > 0
+        && head.around_left.len() == DODO_DIRECTIONS && head.around_right.len() == DODO_DIRECTIONS
+        && head.left.len() == DODO_DIRECTIONS && head.right.len() == DODO_DIRECTIONS
+        && head.phase_codes.len() <= DODO_BANDS && head.phase_steps.len() == steps
+        && file.rooms.len() == modes.len() && file.lfe.len() <= DODO_BANDS && !file.bed_positions.is_empty()
+        && reverb.bands <= DODO_BANDS && reverb.line_delays.len() == DODO_LINES && reverb.line_gains.len() == DODO_LINES
+        && reverb.to_left.len() == DODO_LINES && reverb.to_right.len() == DODO_LINES
+        && size.decorrelation.len() == size.speakers.len()
+        && decorrelator.block > 0 && decorrelator.pre_delay > 0 && decorrelator.all_pass_delays.len() == DODO_VERSIONS
+        && file.limiter.window.len() == DODO_LIMITER_DELAY
+        && filterbank.qmf_prototype.len() == QMF_WINDOW && filterbank.hybrid8.len() == HYBRID_TAPS
+        && filterbank.hybrid4.len() == HYBRID_TAPS && filterbank.hybrid_bands.len() == HYBRID_BANDS
+    if !good { fail Error.BadData }
+    for i in 0..modes.len() { if file.rooms[i].mode != modes[i] { fail Error.BadData } }
+    for section in reverb.allpass { if section.delay == 0 { fail Error.BadData } }
+    for delay in reverb.line_delays { if delay == 0 { fail Error.BadData } }
+    for delay in decorrelator.all_pass_delays { if delay == 0 { fail Error.BadData } }
+    for feed in size.decorrelation {
+        if feed.output < -1 || feed.output >= DODO_VERSIONS.to_i64() || (feed.output >= 0 && feed.sign.abs() != 1.0) { fail Error.BadData }
+    }
+    for x in [file.limiter.slow_build, file.limiter.slow_recover, file.limiter.fast_release, file.limiter.knee] {
+        if !(x > 0.0 && x < 1.0) { fail Error.BadData }
+    }
+    let seen: [bool; 16] = [false; 16]
+    for band in filterbank.hybrid_bands {
+        if band.qmf_band > 2 || band.sub_band >= (if band.qmf_band == 0 { 8u64 } else { 4 }) { fail Error.BadData }
+        let slot = if band.qmf_band == 0 { band.sub_band } else { 8 + (band.qmf_band - 1) * 4 + band.sub_band }
+        if seen[slot] { fail Error.BadData }
+        seen[slot] = true
+    }
+
+    let head_gains: Vec<f32> = Vec.with_capacity(DODO_DIRECTIONS * DODO_WIDTH * 4)
+    for k in 0..DODO_DIRECTIONS {
+        put_complex(mut head_gains, head.left[k])?
+        put_complex(mut head_gains, head.right[k])?
+    }
+    let line_gains: Vec<f32> = []
+    for gains in reverb.line_gains { put_complex(mut line_gains, gains)? }
+    let to_ears: Vec<f32> = []
+    for gains in reverb.to_left { put_complex(mut to_ears, gains)? }
+    for gains in reverb.to_right { put_complex(mut to_ears, gains)? }
+    let lfe: Vec<f32> = Vec.filled(DODO_WIDTH, 0.0)
+    for i in 0..file.lfe.len() { lfe[i] = file.lfe[i] }
+    let bed_positions: Vec<Vec3> = []
+    for p in file.bed_positions { bed_positions.push(point_of(p)?) }
+    let size_speakers: Vec<Vec3> = []
+    for p in size.speakers { size_speakers.push(point_of(p)?) }
+
+    let count = size.speakers.len()
+    let sizes = size.constants.size_steps.to_u64()
+    if sizes < 2 || size.along_x.is_empty() || size.along_y.len() != size.along_x.len() || size.up.is_empty() || size.map.len() < 2 { fail Error.BadData }
+    for pair in size.map { if pair.len() != 2 { fail Error.BadData } }
+    let along_x: Vec<f32> = []
+    let along_y: Vec<f32> = []
+    let up: Vec<f32> = []
+    for rows in size.along_x { along_x.append_copy(flattened(rows, sizes, count)?) }
+    for rows in size.along_y { along_y.append_copy(flattened(rows, sizes, count)?) }
+    for rows in size.up { up.append_copy(flattened(rows, sizes, 2)?) }
+    DodoData {
+        sample_rate: file.sample_rate, head_gains, rooms: file.rooms
+        feedback: flattened(reverb.feedback, DODO_LINES, DODO_LINES)?, line_gains, to_ears, lfe, bed_positions
+        walls: flattened(size.walls, 5, count)?, size_speakers, along_x, along_y, up
+        coefficients: flattened(decorrelator.coefficients, DODO_VERSIONS, DODO_VERSIONS)?
+        head, reverb, size, decorrelator, limiter: file.limiter, filterbank
+    }
+}
+
+/// Add complex gains given as pairs of a real and an imaginary part, one pair per band.
+priv fn put_complex(mut to: Vec<f32>, pairs: Vec<Vec<f32>>) fails { Error } {
+    if pairs.len() != DODO_BANDS { fail Error.BadData }
+    for part in 0..2u64 {
+        for pair in pairs {
+            if pair.len() != 2 { fail Error.BadData }
+            to.push(pair[part])
+        }
+        for _ in DODO_BANDS..DODO_WIDTH { to.push(0.0) }
+    }
+}
+
+priv fn point_of(p: Vec<f32>) -> Vec3 fails { Error } {
+    if p.len() != 3 { fail Error.BadData }
+    Vec3.of(p[0].to_f64(), p[1].to_f64(), p[2].to_f64())
+}

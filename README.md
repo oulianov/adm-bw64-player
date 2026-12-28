@@ -100,6 +100,65 @@ dotnet run --project tools/UiProbe -c Release -- mix.wav pictures     # plays th
 dotnet run --project tools/FilterExport -c Release                    # local/dodo/tables and local/apap to local/filters
 ```
 
+## The Blood player
+
+`blood` has a second player, written in [Blood](https://github.com/anomalyco/blood). It is one program for macOS,
+Windows and Linux, and a web page. Its renderers are ports of the ones in `src/AdmBw64Player.Core`: they put
+out the same samples, in the program and in the browser. The Dodo mode alone differs by rounding, 130 dB below the sound.
+
+- **Move sources while they play.** Drag one in the room, with Shift for its height, or use the sliders for its
+  place, gain, size and diffuseness. A source can keep the movement the file gives it, or stand still.
+- **See the sound.** Each object is a drop of blood that swells with its level, over a pool that mirrors it; bed channels
+  are bone. Nothing moves unless the sound or you move it.
+- **Metadata.** Every element of the file's ADM metadata, with its XML.
+- **Export** to ADM BW64 with your changes in the metadata and the audio as it is, or a render as WAVE (24-bit or
+  float) or FLAC: Binaural, Stereo, 5.1, 7.1, 5.1.2, 5.1.4, 7.1.2, 7.1.4, 9.1.4, 9.1.6 or 22.2.
+- **Three binaural renders**, BEAR, Dodo and Apap, to switch between while it plays and to export.
+- Solo, mute, and a slider that turns your head in the binaural render.
+- It opens with a piece of its own, made while it plays (`blood/demo`).
+
+It needs Blood in the version `blood/workspace.blood` names, and the `blood/vendor/blood-media` submodule:
+
+```sh
+git submodule update --init blood/vendor/blood-media
+scripts/fetch-bear-data.sh
+blood/tools/build-desktop.sh packages      # the program, packed for this system
+blood/tools/build-site.sh site             # the web page: serve the folder and open it
+```
+
+The program takes a file as its argument. On Linux it asks for files with `zenity`.
+
+The Dodo and Apap modes need the filters in `local/filters`, which are never part of a package or of the published page.
+Without them only the BEAR is offered. The program looks for the folder in the `ADM_PLAYER_FILTERS` environment variable,
+then in the checkout it is in. A page served from this machine has them when its folder has a link to them:
+
+```sh
+ln -s "$PWD/local/filters" site/filters
+```
+
+| Folder | |
+|---|---|
+| `blood/engine` | metadata, renderers, playback of a file, export |
+| `blood/player` | the interface, shared by the program and the page |
+| `blood/desktop` | the program: window, picture of the room, sound device (Core Audio, WASAPI, ALSA), files |
+| `blood/web`, `blood/web_engine`, `blood/web_ui` | the page: the engine runs in a worker, the interface and the WebGL room on the page |
+| `blood/demo` | the piece it opens with |
+| `blood/cli` | renders files without playing them |
+
+```sh
+cd blood
+export ADM_PLAYER_DATA=...      # a folder with the three data files, such as the data folder of the page
+blood test engine
+blood test desktop
+tools/same-sound.sh             # the demo's samples are the same as on every other system
+```
+
+`.github/workflows/blood-release.yml` builds, tests and packs the program on each system, and makes a release of a
+tag such as `v1.0.0`. `.github/workflows/blood-page.yml` puts the page on GitHub Pages.
+
+Only the macOS program has been run. A device with fewer channels than the chosen layout gets it mixed down to two.
+Head tracking over OSC and the comparison with an original are in the C# player only.
+
 ## How it works
 
 ```

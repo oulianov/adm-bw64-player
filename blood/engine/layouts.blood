@@ -1,0 +1,69 @@
+namespace ear
+
+/// One loudspeaker of a layout: where it really is, and where the layout says it should be.
+pub struct Speaker {
+    pub name: str
+    pub position: Polar
+    pub nominal: Polar
+    pub is_lfe: bool = false
+}
+
+/// A loudspeaker layout the EAR renders to. The channel order is the order of the rendered channels.
+pub struct Layout {
+    pub name: str
+    pub speakers: Vec<Speaker>
+}
+
+/// The layout with this BS.2051 name, like "0+5+0" for 5.1 or "4+7+0" for 7.1.4.
+pub fn Layout.named(name: str) -> Option<Layout> {
+    for row in LAYOUTS {
+        if row.name == name { return .Some(Layout { name: name.clone(), speakers: parse_speakers(row.channels) }) }
+    }
+    .None
+}
+
+/// Speakers from "name azimuth elevation" entries with commas between them.
+priv fn parse_speakers(text: str) -> Vec<Speaker> {
+    let speakers: Vec<Speaker> = []
+    for entry in text.split(",") {
+        let parts = entry.split(" ")
+        let position = Polar { azimuth: std.num.parse_f64(parts[1]) ?? 0.0, elevation: std.num.parse_f64(parts[2]) ?? 0.0 }
+        speakers.push(Speaker { name: parts[0].clone(), position, nominal: position, is_lfe: parts[0].starts_with("LFE") })
+    }
+    speakers
+}
+
+/// The same layout with the LFE channels removed, which is what sound is panned over.
+pub fn Layout.without_lfe(l: Layout) -> Layout {
+    let speakers: Vec<Speaker> = []
+    for s in l.speakers {
+        if !s.is_lfe { speakers.push(s.clone()) }
+    }
+    Layout { name: l.name.clone(), speakers }
+}
+
+/// Index of the channel with this name.
+pub fn Layout.index_of(l: Layout, name: str) -> Option<u64> {
+    for i in 0..l.speakers.len() {
+        if l.speakers[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Layout.len(l: Layout) -> u64 { l.speakers.len() }
+
+/// The corners of each facet of the layout's panning positions, when the reference renderer worked them out.
+priv fn known_facets(layout: str) -> Option<Vec<Vec<u64>>> {
+    for row in FACETS {
+        if row.name == layout {
+            let facets: Vec<Vec<u64>> = []
+            for entry in row.channels.split(",") {
+                let facet: Vec<u64> = []
+                for corner in entry.split(" ") { facet.push(std.num.parse_u64(corner) ?? 0) }
+                facets.push(facet)
+            }
+            return .Some(facets)
+        }
+    }
+    .None
+}

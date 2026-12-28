@@ -1,0 +1,209 @@
+// Port of the C# engine's RealFft, which stands in for the FFT wrappers of VISR's rbbl library.
+namespace ear
+
+/// Fourier transform of real signals of one power-of-two size, with its tables computed once. A real signal of N samples
+/// is transformed as N/2 complex numbers (even samples real, odd samples imaginary), which halves the work.
+pub struct RealFft {
+    /// Samples per transform.
+    pub size: u64
+    /// Frequencies per transform, from 0 to half the sample rate inclusive.
+    pub bins: u64
+    priv half: u64
+    priv reversed: Vec<u64>
+    /// Rotations of each butterfly stage: the stage that joins blocks of h values keeps its h rotations from index h
+    priv stage_cos: Vec<f32>
+    priv stage_sin: Vec<f32>
+    /// Rotations by one bin of the full-size transform, to split the half-size result into even and odd samples
+    priv bin_cos: Vec<f32>
+    priv bin_sin: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+}
+
+/// Make the tables for a size that is a power of two, 8 or more.
+pub fn RealFft.new(size: u64) -> RealFft {
+    assert size >= 8 && size & (size - 1) == 0
+    let pi = std.f64.PI
+    let half = size / 2
+    let reversed: Vec<u64> = []
+    for i in 0..half {
+        let r: u64 = 0
+        let rest = i
+        let place: u64 = 1
+        while place < half {
+            r = r * 2 + rest % 2
+            rest /= 2
+            place *= 2
+        }
+        reversed.push(r)
+    }
+    let stage_cos: Vec<f32> = Vec.filled(half, 0.0)
+    let stage_sin: Vec<f32> = Vec.filled(half, 0.0)
+    let h: u64 = 1
+    while h < half {
+        for j in 0..h {
+            let angle = pi * j.to_f64() / h.to_f64()
+            stage_cos[h + j] = angle.cos().to_f32()
+            stage_sin[h + j] = (0.0 - angle.sin()).to_f32()
+        }
+        h *= 2
+    }
+    let bin_cos: Vec<f32> = []
+    let bin_sin: Vec<f32> = []
+    for k in 0..half + 1 {
+        let angle = 2.0 * pi * k.to_f64() / size.to_f64()
+        bin_cos.push(angle.cos().to_f32())
+        bin_sin.push(angle.sin().to_f32())
+    }
+    RealFft {
+        size, bins: half + 1, half, reversed, stage_cos, stage_sin, bin_cos, bin_sin
+        re: Vec.filled(half, 0.0), im: Vec.filled(half, 0.0)
+    }
+}
+
+/// Transform `size` samples into `bins` complex bins.
+pub fn RealFft.forward(mut f: RealFft, signal: [f32], mut re: [f32], mut im: [f32]) {
+    let half = f.half
+    for k in 0..half {
+        let j = f.reversed[k]
+        f.re[j] = signal[2 * k]
+        f.im[j] = signal[2 * k + 1]
+    }
+    f.transform()
+
+    // With E and O the spectra of the even and odd samples, bin k of the signal is E + O rotated by k bins
+    let mask = half - 1
+    for k in 0..half + 1 {
+        let a = k & mask
+        let b = (half - k) & mask
+        let even_re = (f.re[a] + f.re[b]) * 0.5
+        let even_im = (f.im[a] - f.im[b]) * 0.5
+        let odd_re = (f.im[a] + f.im[b]) * 0.5
+        let odd_im = (f.re[b] - f.re[a]) * 0.5
+        re[k] = even_re + odd_re * f.bin_cos[k] + odd_im * f.bin_sin[k]
+        im[k] = even_im + odd_im * f.bin_cos[k] - odd_re * f.bin_sin[k]
+    }
+}
+
+/// Transform `bins` complex bins back into `size` samples, scaled so that it undoes `forward`.
+pub fn RealFft.inverse(mut f: RealFft, re: [f32], im: [f32], mut signal: [f32]) {
+    // The real and imaginary parts go in swapped, which makes the forward transform compute the inverse one
+    let half = f.half
+    for k in 0..half {
+        let mirror = half - k
+        let even_re = (re[k] + re[mirror]) * 0.5
+        let even_im = (im[k] - im[mirror]) * 0.5
+        let diff_re = (re[k] - re[mirror]) * 0.5
+        let diff_im = (im[k] + im[mirror]) * 0.5
+        let odd_re = diff_re * f.bin_cos[k] - diff_im * f.bin_sin[k]
+        let odd_im = diff_re * f.bin_sin[k] + diff_im * f.bin_cos[k]
+        let j = f.reversed[k]
+        f.im[j] = even_re - odd_im
+        f.re[j] = even_im + odd_re
+    }
+    f.transform()
+    let scale: f32 = 1.0 / half.to_f32()
+    for k in 0..half {
+        signal[2 * k] = f.im[k] * scale
+        signal[2 * k + 1] = f.re[k] * scale
+    }
+}
+
+/// In-place complex transform of values already in bit-reversed order.
+pub fn RealFft.transform(mut f: RealFft) {
+    let half = f.half
+    let re = f.re.view_of_mut()
+    let im = f.im.view_of_mut()
+    let cos = f.stage_cos.view_of()
+    let sin = f.stage_sin.view_of()
+    // The first two stages only rotate by quarter turns, so they are done together without multiplying
+    let i: u64 = 0
+    while i < half {
+        let a_re = re[i] + re[i + 1]
+        let a_im = im[i] + im[i + 1]
+        let b_re = re[i] - re[i + 1]
+        let b_im = im[i] - im[i + 1]
+        let c_re = re[i + 2] + re[i + 3]
+        let c_im = im[i + 2] + im[i + 3]
+        let d_re = re[i + 2] - re[i + 3]
+        let d_im = im[i + 2] - im[i + 3]
+        re[i] = a_re + c_re
+        im[i] = a_im + c_im
+        re[i + 2] = a_re - c_re
+        im[i + 2] = a_im - c_im
+        re[i + 1] = b_re + d_im
+        im[i + 1] = b_im - d_re
+        re[i + 3] = b_re - d_im
+        im[i + 3] = b_im + d_re
+        i += 4
+    }
+    let h: u64 = 4
+    while h < half {
+        let start: u64 = 0
+        while start < half {
+            let j: u64 = 0
+            while j < h {
+                let low = start + j
+                let high = low + h
+                let wr = std.simd.f32x4.load_slice(cos, h + j)
+                let wi = std.simd.f32x4.load_slice(sin, h + j)
+                let br = std.simd.f32x4.load_slice(re, high)
+                let bi = std.simd.f32x4.load_slice(im, high)
+                let tr = br.mul(wr).sub(bi.mul(wi))
+                let ti = br.mul(wi).add(bi.mul(wr))
+                let ar = std.simd.f32x4.load_slice(re, low)
+                let ai = std.simd.f32x4.load_slice(im, low)
+                std.simd.f32x4.store_slice(ar.add(tr), mut re, low)
+                std.simd.f32x4.store_slice(ai.add(ti), mut im, low)
+                std.simd.f32x4.store_slice(ar.sub(tr), mut re, high)
+                std.simd.f32x4.store_slice(ai.sub(ti), mut im, high)
+                j += 4
+            }
+            start += 2 * h
+        }
+        h *= 2
+    }
+}
+
+/// Add the product of two spectra to a third one.
+priv fn multiply_add(a_re: [f32], a_im: [f32], b_re: [f32], b_im: [f32], mut sum_re: [f32], mut sum_im: [f32]) {
+    let n = sum_re.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let ar = std.simd.f32x4.load_slice(a_re, i)
+        let ai = std.simd.f32x4.load_slice(a_im, i)
+        let br = std.simd.f32x4.load_slice(b_re, i)
+        let bi = std.simd.f32x4.load_slice(b_im, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(sum_re, i).add(ar.mul(br)).sub(ai.mul(bi)), mut sum_re, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(sum_im, i).add(ar.mul(bi)).add(ai.mul(br)), mut sum_im, i)
+        i += 4
+    }
+    while i < n {
+        sum_re[i] = sum_re[i] + (a_re[i] * b_re[i] - a_im[i] * b_im[i])
+        sum_im[i] = sum_im[i] + (a_re[i] * b_im[i] + a_im[i] * b_re[i])
+        i += 1
+    }
+}
+
+/// Add the product of two spectra, scaled, to a third one.
+priv fn multiply_add_scaled(a_re: [f32], a_im: [f32], b_re: [f32], b_im: [f32], gain: f32, mut sum_re: [f32], mut sum_im: [f32]) {
+    let n = sum_re.len()
+    let by = std.simd.f32x4.splat(gain)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let ar = std.simd.f32x4.load_slice(a_re, i).mul(by)
+        let ai = std.simd.f32x4.load_slice(a_im, i).mul(by)
+        let br = std.simd.f32x4.load_slice(b_re, i)
+        let bi = std.simd.f32x4.load_slice(b_im, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(sum_re, i).add(ar.mul(br)).sub(ai.mul(bi)), mut sum_re, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(sum_im, i).add(ar.mul(bi)).add(ai.mul(br)), mut sum_im, i)
+        i += 4
+    }
+    while i < n {
+        let ar = a_re[i] * gain
+        let ai = a_im[i] * gain
+        sum_re[i] = sum_re[i] + (ar * b_re[i] - ai * b_im[i])
+        sum_im[i] = sum_im[i] + (ar * b_im[i] + ai * b_re[i])
+        i += 1
+    }
+}

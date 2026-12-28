@@ -1,0 +1,178 @@
+// Port of the C# engine's FirFilterMatrix: VISR's rcl::FirFilterMatrix and rcl::InterpolatingFirFilterMatrix
+// (rbbl::MultichannelConvolverUniform and rbbl::CrossfadingConvolverUniform), which the BEAR's dsp.cpp uses for its
+// BRIRs, decorrelators and HOA decoder.
+namespace ear
+
+/// Filters as they are applied: which input each takes, which output it adds to, and the spectra of its pieces.
+priv struct Routes {
+    inputs: Vec<u64> = []
+    outputs: Vec<u64> = []
+    re: Vec<f32> = []
+    im: Vec<f32> = []
+}
+
+/// Filters blocks of several inputs with FIR filters and sums the results into outputs, as told by a list of routes. The
+/// filters are applied in the frequency domain, cut in pieces of one block (uniformly partitioned convolution), so the
+/// result is the plain convolution, without added delay. Because the history kept is that of the inputs, new filters
+/// apply to sound already played: changing the routes with a crossfade gives, for one block, a linear fade from the old
+/// filters' output to the new filters' output.
+pub struct FilterMatrix {
+    priv inputs: u64
+    priv outputs: u64
+    priv block: u64
+    priv length: u64
+    priv partitions: u64
+    /// Blocks it takes for sound to leave an input's window
+    priv window_blocks: u64
+    priv fft: RealFft
+    /// The last samples of each input, as many as the FFT takes
+    priv windows: Vec<f32>
+    /// Spectra of each input's window at each of the last blocks, in a ring that starts at head
+    priv history_re: Vec<f32>
+    priv history_im: Vec<f32>
+    priv history_active: Vec<bool>
+    /// Blocks since each input last made a sound, to know when its window holds only silence
+    priv quiet: Vec<u64>
+    priv sum_re: Vec<f32>
+    priv sum_im: Vec<f32>
+    priv time: Vec<f32>
+    priv previous: Vec<f32>
+    priv routes: Routes
+    priv old_routes: Routes
+    priv fading: bool
+    priv head: u64
+}
+
+/// Make a matrix for blocks of `block` samples and filters of `length` samples.
+pub fn FilterMatrix.new(inputs: u64, outputs: u64, block: u64, length: u64) -> FilterMatrix {
+    let partitions = (length + block - 1) / block
+    // A block of output needs a block of input and the block before it, as filter pieces are a block long
+    let size: u64 = 8
+    while size < 2 * block { size *= 2 }
+    let fft = RealFft.new(size)
+    let bins = fft.bins
+    let window_blocks = (size + block - 1) / block
+    FilterMatrix {
+        inputs, outputs, block, length, partitions, window_blocks, fft
+        windows: Vec.filled(inputs * size, 0.0)
+        history_re: Vec.filled(inputs * partitions * bins, 0.0)
+        history_im: Vec.filled(inputs * partitions * bins, 0.0)
+        history_active: Vec.filled(inputs * partitions, false)
+        quiet: Vec.filled(inputs, window_blocks)
+        sum_re: Vec.filled(bins, 0.0), sum_im: Vec.filled(bins, 0.0)
+        time: Vec.filled(size, 0.0), previous: Vec.filled(block, 0.0)
+        routes: Routes {}, old_routes: Routes {}, fading: false, head: 0
+    }
+}
+
+/// Replace the routes. Each adds one input, filtered, to one output; several may share inputs and outputs. The taps are
+/// those of each route's filter, one after the other. With a crossfade the previous routes fade to these over the next
+/// block instead of switching at once.
+pub fn FilterMatrix.set_routes(mut m: FilterMatrix, inputs: [u64], outputs: [u64], taps: [f32], crossfade: bool) {
+    assert inputs.len() == outputs.len() && taps.len() == inputs.len() * m.length
+    // A fade that was asked for but never rendered is dropped
+    if crossfade { std.mem.swap(mut m.routes, mut m.old_routes) }
+    m.fading = crossfade
+    let bins = m.fft.bins
+    let size = inputs.len() * m.partitions * bins
+    m.routes.inputs.clear()
+    m.routes.outputs.clear()
+    if m.routes.re.len() != size {
+        m.routes.re = Vec.filled(size, 0.0)
+        m.routes.im = Vec.filled(size, 0.0)
+    }
+    for i in 0..inputs.len() {
+        assert inputs[i] < m.inputs && outputs[i] < m.outputs
+        m.routes.inputs.push(inputs[i])
+        m.routes.outputs.push(outputs[i])
+        for p in 0..m.partitions {
+            let from = i * m.length + p * m.block
+            let count = std.num.min(m.block, m.length - p * m.block)
+            std.slice.fill(mut m.time, 0.0)
+            let _ = std.slice.copy_from(mut m.time[0..count], taps[from..from + count])
+            let at = (i * m.partitions + p) * bins
+            m.fft.forward(m.time, mut m.routes.re[at..at + bins], mut m.routes.im[at..at + bins])
+        }
+    }
+}
+
+/// Filter one block into the outputs, which are overwritten. Silent inputs cost almost nothing.
+pub fn FilterMatrix.process(mut m: FilterMatrix, input: Channels, mut output: Channels) {
+    let size = m.fft.size
+    let bins = m.fft.bins
+    let block = m.block
+    m.head = (m.head + m.partitions - 1) % m.partitions
+    for i in 0..m.inputs {
+        let sound = input.active[i] && has_sound(input.of(i))
+        let slot = i * m.partitions + m.head
+        m.history_active[slot] = sound || m.quiet[i] + 1 < m.window_blocks
+        if !sound && m.quiet[i] >= m.window_blocks { continue }
+
+        let from = i * size
+        std.slice.copy_within(mut m.windows, from, from + block, size - block)
+        if sound {
+            let _ = std.slice.copy_from(mut m.windows[from + size - block..from + size], input.of(i))
+            m.quiet[i] = 0
+        } else {
+            std.slice.fill(mut m.windows[from + size - block..from + size], 0.0)
+            m.quiet[i] += 1
+        }
+        if m.history_active[slot] {
+            let at = slot * bins
+            m.fft.forward(m.windows.view_of()[from..from + size], mut m.history_re[at..at + bins], mut m.history_im[at..at + bins])
+        }
+    }
+
+    for o in 0..m.outputs {
+        output.active[o] = true
+        let from = o * block
+        m.routes.render(o, m.head, m.partitions, m.history_re, m.history_im, m.history_active, mut m.sum_re, mut m.sum_im, mut m.fft, mut m.time, mut output.samples[from..from + block])
+        if m.fading {
+            m.old_routes.render(o, m.head, m.partitions, m.history_re, m.history_im, m.history_active, mut m.sum_re, mut m.sum_im, mut m.fft, mut m.time, mut m.previous)
+            // Same ramp as the gains: the new filters are fully in on the last sample
+            let step: f32 = 1.0 / block.to_f32()
+            for n in 0..block {
+                let old = m.previous[n]
+                output.samples[from + n] = old + (output.samples[from + n] - old) * ((n + 1).to_f32() * step)
+            }
+        }
+    }
+    m.fading = false
+}
+
+/// Forget the inputs received so far. The routes stay.
+pub fn FilterMatrix.reset(mut m: FilterMatrix) {
+    std.slice.fill(mut m.windows, 0.0)
+    std.slice.fill(mut m.history_active, false)
+    std.slice.fill(mut m.quiet, m.window_blocks)
+    m.fading = false
+}
+
+/// The block one set of routes gives on one output: each piece of each filter applied to the input as it was that many
+/// blocks ago, summed as spectra, then transformed back once.
+pub fn Routes.render(r: Routes, output: u64, head: u64, partitions: u64, history_re: [f32], history_im: [f32], history_active: [bool], mut sum_re: [f32], mut sum_im: [f32], mut fft: RealFft, mut time: [f32], mut target: [f32]) {
+    let bins = fft.bins
+    let any = false
+    for i in 0..r.inputs.len() {
+        if r.outputs[i] != output { continue }
+        for p in 0..partitions {
+            let slot = r.inputs[i] * partitions + (head + p) % partitions
+            if !history_active[slot] { continue }
+            if !any {
+                std.slice.fill(mut sum_re, 0.0)
+                std.slice.fill(mut sum_im, 0.0)
+                any = true
+            }
+            let x = slot * bins
+            let f = (i * partitions + p) * bins
+            multiply_add(history_re[x..x + bins], history_im[x..x + bins], r.re.view_of()[f..f + bins], r.im.view_of()[f..f + bins], mut sum_re, mut sum_im)
+        }
+    }
+    if !any {
+        std.slice.fill(mut target, 0.0)
+        return
+    }
+    // The start of the transform is wrapped around; its last block is the valid output
+    fft.inverse(sum_re, sum_im, mut time)
+    let _ = std.slice.copy_from(mut target, time[time.len() - target.len()..time.len()])
+}

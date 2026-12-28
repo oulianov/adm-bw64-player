@@ -1,0 +1,160 @@
+// Port of libear src/object_based/gain_calculator_objects.cpp and src/direct_speakers/gain_calculator_direct_speakers.cpp.
+namespace ear
+
+/// Calculates the gains that render an object to the loudspeakers of a layout, split into a direct part and a diffuse
+/// part that goes through the decorrelators.
+pub struct ObjectGains {
+    priv is_lfe: Vec<bool>
+    priv extent: ExtentPanner
+}
+
+/// Make a calculator for a layout, which may have LFE channels; their gains are always 0.
+pub fn ObjectGains.new(layout: Layout) -> ObjectGains fails { Error } {
+    let is_lfe: Vec<bool> = []
+    for s in layout.speakers { is_lfe.push(s.is_lfe) }
+    ObjectGains { is_lfe, extent: ExtentPanner.new(Panner.new(layout.without_lfe())?)? }
+}
+
+/// Set one direct and one diffuse gain per channel of the layout.
+pub fn ObjectGains.calculate(g: ObjectGains, metadata: ObjectMetadata, mut direct: [f64], mut diffuse: [f64]) fails { Error } {
+    // libear leaves Cartesian blocks to its caller, which converts them like this
+    let m = metadata.to_polar()
+    let panned: [f64; 48] = [0.0; 48]
+    g.extent.handle(m.polar.to_vector(), m.width, m.height, m.depth, mut panned)?
+    let direct_gain = m.gain * (1.0 - m.diffuse).sqrt()
+    let diffuse_gain = m.gain * m.diffuse.sqrt()
+    let next: u64 = 0
+    for i in 0..g.is_lfe.len() {
+        let gain = if g.is_lfe[i] { 0.0 } else { panned[next] }
+        if !g.is_lfe[i] { next += 1 }
+        direct[i] = gain * direct_gain
+        diffuse[i] = gain * diffuse_gain
+    }
+}
+
+/// Calculates the gains that send a bed (DirectSpeakers) channel to the loudspeakers of a layout, which may have LFE
+/// channels.
+pub struct BedGains {
+    priv layout: Layout
+    priv panner: Panner
+}
+
+pub fn BedGains.new(layout: Layout) -> BedGains fails { Error } {
+    BedGains { panner: Panner.new(layout.without_lfe())?, layout: layout.clone() }
+}
+
+/// The BS.2051 name in a speaker label, which may be a URN or another name of an LFE channel.
+pub fn nominal_label(label: str) -> str {
+    if label == "LFE" || label == "LFEL" { return "LFE1" }
+    if label == "LFER" { return "LFE2" }
+    if label.starts_with("urn:itu:bs:2051:") {
+        let parts = label.split(":")
+        if parts.len() >= 7 && parts[5] == "speaker" { return label[(label.find("speaker:") ?? 0) + 8..label.len()].clone() }
+    }
+    label.clone()
+}
+
+pub fn SpeakerMetadata.is_lfe(m: SpeakerMetadata) -> bool {
+    if m.low_pass is .Some(f) && f <= 200.0 && m.high_pass is .None { return true }
+    for label in m.labels {
+        let name = nominal_label(label)
+        if name == "LFE1" || name == "LFE2" { return true }
+    }
+    false
+}
+
+/// The channel of the right kind that is within the bounds of the position and closest to it, or None when there is
+/// none or the two closest are as close as each other.
+pub fn BedGains.within_bounds(g: BedGains, p: SpeakerPosition, is_lfe: bool, tolerance: f64) -> Option<u64> {
+    let target = (Polar { azimuth: p.a, elevation: p.b, distance: p.c }).to_vector()
+    let closest: Option<u64> = .None
+    let distance = std.f64.INFINITY
+    let next = std.f64.INFINITY
+    for i in 0..g.layout.speakers.len() {
+        let s = g.layout.speakers[i]
+        let azimuth_fits = inside_angle_range(s.nominal.azimuth, p.a_bounds.min ?? p.a, p.a_bounds.max ?? p.a, tolerance) || s.nominal.elevation.abs() >= 90.0 - tolerance
+        let elevation_fits = s.nominal.elevation > (p.b_bounds.min ?? p.b) - tolerance && s.nominal.elevation < (p.b_bounds.max ?? p.b) + tolerance
+        let distance_fits = s.nominal.distance > (p.c_bounds.min ?? p.c) - tolerance && s.nominal.distance < (p.c_bounds.max ?? p.c) + tolerance
+        if s.is_lfe != is_lfe || !azimuth_fits || !elevation_fits || !distance_fits { continue }
+        let d = s.position.to_vector().sub(target).norm()
+        if d < distance {
+            next = distance
+            distance = d
+            closest = .Some(i)
+        } else if d < next {
+            next = d
+        }
+    }
+    if (distance - next).abs() > tolerance { closest } else { .None }
+}
+
+/// Set the gains of a bed channel, one per channel of the layout.
+pub fn BedGains.calculate(g: BedGains, m: SpeakerMetadata, mut gains: [f64]) fails { Error } {
+    let tolerance = 1e-5
+    let is_lfe = m.is_lfe()
+    for i in 0..gains.len() { gains[i] = 0.0 }
+
+    // A channel of a common definitions pack follows the first downmix rule that applies
+    if m.pack is .Some(pack) {
+        if m.labels.is_empty() { fail Error.UnsupportedMetadata }
+        if itu_pack_layout(pack) is .Some(input) {
+            let label = nominal_label(m.labels[0])
+            for rule in RULES {
+                if rule.label != label { continue }
+                if !rule.inputs.is_empty() && !rule.inputs.split(" ").contains(input) { continue }
+                if !rule.outputs.is_empty() && !rule.outputs.split(" ").contains(g.layout.name) { continue }
+                if g.apply_rule(rule.gains, mut gains) { return }
+            }
+        }
+    }
+
+    // Otherwise it goes to the loudspeaker of the same kind named by one of its labels, earlier labels first
+    for label in m.labels {
+        if g.layout.index_of(nominal_label(label)) is .Some(i) && g.layout.speakers[i].is_lfe == is_lfe {
+            gains[i] = 1.0
+            return
+        }
+    }
+
+    // Otherwise to the closest loudspeaker of the same kind within the bounds of its position. The Cartesian form is
+    // converted the way objects are, which libear leaves to its caller.
+    let position = m.position
+    if position.cartesian {
+        let polar = Vec3.of(position.a, position.b, position.c).cube_to_polar()
+        position = SpeakerPosition { a: polar.azimuth, b: polar.elevation, c: polar.distance }
+    }
+    if g.within_bounds(position, is_lfe, tolerance) is .Some(i) {
+        gains[i] = 1.0
+        return
+    }
+
+    // Otherwise LFE goes to the first LFE loudspeaker, and anything else is panned
+    if is_lfe {
+        if g.layout.index_of("LFE1") is .Some(i) { gains[i] = 1.0 }
+        return
+    }
+    let panned: [f64; 48] = [0.0; 48]
+    if !g.panner.handle((Polar { azimuth: position.a, elevation: position.b, distance: position.c }).to_vector(), mut panned) { fail Error.Unpannable }
+    let next: u64 = 0
+    for i in 0..gains.len() {
+        if !g.layout.speakers[i].is_lfe {
+            gains[i] = panned[next]
+            next += 1
+        }
+    }
+}
+
+/// Set the gains of a downmix rule, or answer false when the layout lacks one of its loudspeakers.
+pub fn BedGains.apply_rule(g: BedGains, rule: str, mut gains: [f64]) -> bool {
+    let entries = rule.split(",")
+    for entry in entries {
+        if g.layout.index_of(entry.split(" ")[0]) is .None { return false }
+    }
+    for entry in entries {
+        let parts = entry.split(" ")
+        let power = parts[1].split("/")
+        let ratio = (std.num.parse_f64(power[0]) ?? 0.0) / (std.num.parse_f64(power[1]) ?? 1.0)
+        if g.layout.index_of(parts[0]) is .Some(i) { gains[i] = ratio.sqrt() }
+    }
+    true
+}

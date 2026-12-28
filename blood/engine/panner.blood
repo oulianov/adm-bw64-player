@@ -1,0 +1,314 @@
+// Port of libear src/common/point_source_panner.hpp and src/common/point_source_panner.cpp.
+namespace ear
+
+/// The most loudspeakers a layout may have, counting those added to fill it. The gains of a position are worked out in
+/// arrays of this size, so that panning does not allocate.
+pub const MAX_SPEAKERS: u64 = 48
+
+/// Three loudspeakers panned between with VBAP. The gains are positive, have a norm of 1, and the loudspeaker positions
+/// weighted by them point at the panned position.
+@derive(Copy)
+priv struct Triplet {
+    corners: [u64; 3]
+    // Columns of the inverse of the matrix that has the loudspeaker positions as rows
+    basis: [Vec3; 3]
+}
+
+/// A part of the sphere around the listener that can pan the positions inside it.
+priv enum Region {
+    Three { triplet: Triplet }
+    /// A ring of loudspeakers around a virtual one at their centre. Positions are panned in the triangles between the
+    /// virtual loudspeaker (corner `channels.len()`) and each edge of the ring, then the virtual loudspeaker's gain is
+    /// shared between the real ones.
+    Ring { channels: Vec<u64>, edges: Vec<Triplet>, share: f64 }
+    /// Four loudspeakers forming a quadrilateral, panned between by finding where the position is along both pairs of
+    /// opposite edges. The corners are in order around the edge; the bases hold one vector per coefficient of the
+    /// quadratic whose root is how far the position is along an edge.
+    Four { channels: [u64; 4], positions: [Vec3; 4], order: [u64; 4], basis_x: [Vec3; 3], basis_y: [Vec3; 3] }
+    /// Pans for two loudspeakers by panning for 5.0 and downmixing, as BS.2127 asks for stereo.
+    Stereo { left: u64, right: u64, surround: Vec<Panner> }
+}
+
+/// Calculates the gains that place a sound at one point of the sphere around the listener, for the loudspeakers of a
+/// layout.
+pub struct Panner {
+    priv regions: Vec<Region>
+    /// The layout channel that each channel of the regions is mixed into, as the regions also pan over the loudspeakers
+    /// added to fill the layout. Empty when the regions pan over the layout itself.
+    priv downmix: Vec<u64>
+    /// Number of gains, one per channel of the layout.
+    pub outputs: u64
+}
+
+pub fn Triplet.new(corners: [u64; 3], a: Vec3, b: Vec3, c: Vec3) -> Triplet {
+    let determinant = a.dot(b.cross(c))
+    Triplet { corners, basis: [b.cross(c).divided(determinant), c.cross(a).divided(determinant), a.cross(b).divided(determinant)] }
+}
+
+/// Gains of the three corners for a position, or None when it is outside the triangle.
+pub fn Triplet.handle(t: Triplet, position: Vec3) -> Option<[f64; 3]> {
+    let gains: [f64; 3] = [position.dot(t.basis[0]), position.dot(t.basis[1]), position.dot(t.basis[2])]
+    let epsilon = -1e-11
+    if gains[0] < epsilon || gains[1] < epsilon || gains[2] < epsilon { return .None }
+    normalize(mut gains)
+    for i in 0..3 { gains[i] = gains[i].clamp(0.0, 1.0) }
+    .Some(gains)
+}
+
+/// Scale gains to a power of 1.
+priv fn normalize(mut gains: [f64]) {
+    let sum: f64 = 0.0
+    for g in gains { sum += g * g }
+    let norm = sum.sqrt()
+    for i in 0..gains.len() { gains[i] = gains[i] / norm }
+}
+
+/// Coefficients of the quadratic for how far a position is from edge a-d to edge b-c.
+priv fn edge_basis(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> [Vec3; 3] {
+    let ba = b.sub(a)
+    let cd = c.sub(d)
+    [ba.cross(cd), a.cross(cd).add(ba.cross(d)), a.cross(d)]
+}
+
+/// How far along an edge a position is, from 0 to 1.
+priv fn along_edge(position: Vec3, basis: [Vec3; 3]) -> Option<f64> {
+    let epsilon = 1e-10
+    let a = basis[0].dot(position)
+    let b = basis[1].dot(position)
+    let c = basis[2].dot(position)
+    // The first real root of a x² + b x + c that is between 0 and 1
+    if c.abs() < epsilon { return .Some(0.0) }
+    if a.abs() < epsilon { return on_edge((0.0 - c) / b) }
+    let discriminant = b * b - 4.0 * a * c
+    if discriminant > epsilon {
+        let first = on_edge((0.0 - b + discriminant.sqrt()) / (2.0 * a))
+        if first is .Some(_) { return first }
+        return on_edge((0.0 - b - discriminant.sqrt()) / (2.0 * a))
+    }
+    if discriminant > 0.0 - epsilon { return on_edge((0.0 - b) / (2.0 * a)) }
+    .None
+}
+
+priv fn on_edge(root: f64) -> Option<f64> {
+    if -1e-10 < root && root < 1.0 + 1e-10 { .Some(root.clamp(0.0, 1.0)) } else { .None }
+}
+
+/// Set the gains of the region's loudspeakers for a position in `gains`, which is all zero, or answer false when the
+/// position is outside the region.
+pub fn Region.handle(r: Region, position: Vec3, mut gains: [f64]) -> bool {
+    match r {
+        .Three(t) => {
+            let .Some(g) = t.handle(position) else { return false }
+            for i in 0..3 { gains[t.corners[i]] = g[i] }
+            true
+        },
+        .Ring { channels, edges, share } => {
+            let n = channels.len()
+            for edge in edges {
+                if edge.handle(position) is .Some(g) {
+                    let ring: [f64; 48] = [0.0; 48]
+                    let centre: f64 = 0.0
+                    for i in 0..3 {
+                        if edge.corners[i] == n { centre = g[i] } else { ring[edge.corners[i]] = g[i] }
+                    }
+                    for i in 0..n { ring[i] = ring[i] + share * centre }
+                    normalize(mut ring[0..n])
+                    for i in 0..n { gains[channels[i]] = ring[i] }
+                    return true
+                }
+            }
+            false
+        },
+        .Four { channels, positions, order, basis_x, basis_y } => {
+            let .Some(x) = along_edge(position, basis_x) else { return false }
+            let .Some(y) = along_edge(position, basis_y) else { return false }
+            let g: [f64; 4] = [0.0; 4]
+            g[order[0]] = (1.0 - x) * (1.0 - y)
+            g[order[1]] = x * (1.0 - y)
+            g[order[2]] = x * y
+            g[order[3]] = (1.0 - x) * y
+            // The other side of the sphere also has a solution, which points away from the position
+            let panned = ORIGIN
+            for i in 0..4 { panned = panned.add(positions[i].scaled(g[i])) }
+            if panned.dot(position) <= 0.0 { return false }
+            normalize(mut g)
+            for i in 0..4 { gains[channels[i]] = g[i] }
+            true
+        },
+        .Stereo { left, right, surround } => {
+            // Front left, front right, centre, left surround, right surround
+            let s: [f64; 5] = [0.0; 5]
+            if !surround[0].handle(position, mut s) { return false }
+            let third = (3.0f64).sqrt() / 3.0
+            let half = (0.5f64).sqrt()
+            let g: [f64; 2] = [s[0] + third * s[2] + half * s[3], s[1] + third * s[2] + half * s[4]]
+            normalize(mut g)
+            // The level falls from 0 dB for sounds at the front to -3 dB for sounds at the back
+            let front = s[0].max(s[1].max(s[2]))
+            let back = s[3].max(s[4])
+            let level = (0.5f64).pow(0.5 * back / (front + back))
+            gains[left] = g[0] * level
+            gains[right] = g[1] * level
+            true
+        },
+    }
+}
+
+/// Set the gains for a sound in the direction of a position, one per channel of the layout. Answers false when no region
+/// handles the position.
+pub fn Panner.handle(p: Panner, position: Vec3, mut gains: [f64]) -> bool {
+    let full: [f64; 48] = [0.0; 48]
+    for part in p.regions {
+        if !part.handle(position, mut full) { continue }
+        if p.downmix.is_empty() {
+            for i in 0..p.outputs { gains[i] = full[i] }
+            return true
+        }
+        // Mix the extra loudspeakers into the real ones and bring the power back to 1
+        for i in 0..p.outputs { gains[i] = 0.0 }
+        for i in 0..p.downmix.len() { gains[p.downmix[i]] = gains[p.downmix[i]] + full[i] }
+        normalize(mut gains[0..p.outputs])
+        return true
+    }
+    false
+}
+
+/// Make a panner for a layout that has no LFE channels.
+pub fn Panner.new(layout: Layout) -> Panner fails { Error } {
+    for s in layout.speakers {
+        if s.is_lfe { fail Error.UnsupportedLayout }
+        if s.name == "M+SC" || s.name == "M-SC" {
+            let azimuth = s.position.azimuth.abs()
+            if !(5.0 <= azimuth && azimuth <= 25.0) { fail Error.UnsupportedLayout }
+        }
+    }
+    if layout.name == "0+2+0" {
+        let .Some(left) = layout.index_of("M+030") else { fail Error.UnsupportedLayout }
+        let .Some(right) = layout.index_of("M-030") else { fail Error.UnsupportedLayout }
+        let .Some(five) = Layout.named("0+5+0") else { fail Error.UnsupportedLayout }
+        let surround: Vec<Panner> = [Panner.of_hull(five.without_lfe())?]
+        return Panner { regions: [.Stereo { left, right, surround }], downmix: [], outputs: 2 }
+    }
+    Panner.of_hull(layout)?
+}
+
+/// A loudspeaker added above or below one of the middle layer where the upper or lower layer has none, so that sounds
+/// there are panned to the middle layer and not across the gap. Its output goes to channel `target`.
+@derive(Copy)
+priv struct Extra {
+    real: Polar
+    nominal: Polar
+    target: u64
+}
+
+priv fn extra_speakers(layout: Layout) -> Vec<Extra> {
+    let extra: Vec<Extra> = []
+    // The lower layer, then the upper one
+    for side in 0..2 {
+        let nominal: f64 = if side == 0 { -30.0 } else { 30.0 }
+        let lower: f64 = if side == 0 { -70.0 } else { 10.0 }
+        let upper: f64 = if side == 0 { -10.0 } else { 70.0 }
+        // A middle loudspeaker gets a copy in this layer when it is further round than the layer reaches, with some room so
+        // sounds moving sideways do not suddenly move up or down. A layer without loudspeakers gets a copy of each.
+        let count: f64 = 0.0
+        let widest: f64 = 0.0
+        let total: f64 = 0.0
+        for s in layout.speakers {
+            if lower <= s.nominal.elevation && s.nominal.elevation <= upper {
+                count += 1.0
+                widest = widest.max(s.nominal.azimuth.abs())
+                total += s.position.elevation
+            }
+        }
+        let limit = if count > 0.0 { widest + 40.0 } else { 0.0 }
+        let elevation = if count > 0.0 { total / count } else { nominal }
+        for i in 0..layout.speakers.len() {
+            let s = layout.speakers[i]
+            if s.nominal.elevation >= -10.0 && s.nominal.elevation <= 10.0 && s.position.azimuth.abs() >= limit - 1e-5 {
+                extra.push(Extra {
+                    real: Polar { azimuth: s.position.azimuth, elevation }
+                    nominal: Polar { azimuth: s.nominal.azimuth, elevation: nominal }
+                    target: i
+                })
+            }
+        }
+    }
+    extra
+}
+
+pub fn Panner.of_hull(layout: Layout) -> Panner fails { Error } {
+    // The positions panned over: real loudspeakers, extra loudspeakers, then virtual ones
+    let real: Vec<Vec3> = []
+    let nominal: Vec<Vec3> = []
+    let downmix: Vec<u64> = []
+    for i in 0..layout.speakers.len() {
+        let s = layout.speakers[i]
+        real.push(direction(s.position.azimuth, s.position.elevation))
+        nominal.push(direction(s.nominal.azimuth, s.nominal.elevation))
+        downmix.push(i)
+    }
+    for e in extra_speakers(layout) {
+        real.push(direction(e.real.azimuth, e.real.elevation))
+        nominal.push(direction(e.nominal.azimuth, e.nominal.elevation))
+        downmix.push(e.target)
+    }
+
+    // Virtual loudspeakers below and above become the centres of rings. None is added above when the layout has a
+    // loudspeaker that may be right overhead, as the gains would jump around it.
+    let virtuals: Vec<u64> = [real.len()]
+    real.push(Vec3.of(0.0, 0.0, -1.0))
+    nominal.push(Vec3.of(0.0, 0.0, -1.0))
+    if layout.index_of("T+000") is .None && layout.index_of("UH+180") is .None {
+        virtuals.push(real.len())
+        real.push(Vec3.of(0.0, 0.0, 1.0))
+        nominal.push(Vec3.of(0.0, 0.0, 1.0))
+    }
+    if real.len() > MAX_SPEAKERS { fail Error.UnsupportedLayout }
+
+    let facets = if known_facets(layout.name) is .Some(known) { known.clone() } else { convex_hull_facets(nominal)? }
+    let regions: Vec<Region> = []
+    for v in virtuals {
+        let ring: Vec<u64> = []
+        for facet in facets {
+            if !facet.contains(v) { continue }
+            for corner in facet {
+                if corner == v { continue }
+                if virtuals.contains(corner) { fail Error.UnsupportedLayout }
+                insert_sorted(mut ring, corner)
+            }
+        }
+        let positions: Vec<Vec3> = []
+        for corner in ring { positions.push(real[corner]) }
+        let order = ngon_vertex_order(positions)
+        let edges: Vec<Triplet> = []
+        for i in 0..order.len() {
+            let a = order[i]
+            let b = order[(i + 1) % order.len()]
+            edges.push(Triplet.new([a, b, ring.len()], positions[a], positions[b], real[v]))
+        }
+        regions.push(.Ring { share: 1.0 / ring.len().to_f64().sqrt(), channels: ring, edges })
+    }
+    for facet in facets {
+        if facet.view_of().any({ corner => virtuals.contains(corner) }) { continue }
+        if facet.len() == 3 {
+            regions.push(.Three(Triplet.new([facet[0], facet[1], facet[2]], real[facet[0]], real[facet[1]], real[facet[2]])))
+        } else if facet.len() == 4 {
+            let positions: Vec<Vec3> = [real[facet[0]], real[facet[1]], real[facet[2]], real[facet[3]]]
+            let order = ngon_vertex_order(positions)
+            let a = positions[order[0]]
+            let b = positions[order[1]]
+            let c = positions[order[2]]
+            let d = positions[order[3]]
+            regions.push(.Four {
+                channels: [facet[0], facet[1], facet[2], facet[3]]
+                positions: [positions[0], positions[1], positions[2], positions[3]]
+                order: [order[0], order[1], order[2], order[3]]
+                basis_x: edge_basis(a, b, c, d)
+                basis_y: edge_basis(b, c, d, a)
+            })
+        } else {
+            fail Error.UnsupportedLayout
+        }
+    }
+    Panner { regions, downmix, outputs: layout.speakers.len() }
+}

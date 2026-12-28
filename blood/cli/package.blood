@@ -1,0 +1,13 @@
+/// Command line of the player: renders files without playing them.
+Package {
+    name: "cli_player"
+    entry: "cli_player.main"
+    caps: [.Fs, .Env, .Stdio, .Clock]
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "demo" }
+        Dep { name: "media.core" }
+        Dep { name: "media.io" }
+        Dep { name: "media.io.fs", caps: [.Fs] }
+    ]
+}

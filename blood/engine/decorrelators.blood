@@ -1,0 +1,101 @@
+// Port of libear src/decorrelate.cpp and include/ear/decorrelate.hpp: the filters that make the diffuse part of objects
+// sound different in every loudspeaker.
+namespace ear
+
+priv const DECORRELATOR_LENGTH: u64 = 512
+
+/// The delay in samples of the decorrelation filters, which the direct path needs to match.
+pub const DECORRELATOR_DELAY: u64 = 255
+
+/// The Mersenne Twister with the parameters and seeding of std::mt19937, so that filters are the same as the reference
+/// renderer's.
+priv struct Twister {
+    state: Vec<u32>
+    index: u64
+}
+
+@overflow(wrap)
+pub fn Twister.new(seed: u32) -> Twister {
+    let state: Vec<u32> = [seed]
+    for i in 1..624 {
+        let last = state[i - 1]
+        state.push(1_812_433_253 * (last ^ (last >> 30)) + i.to_u32())
+    }
+    Twister { state, index: 624 }
+}
+
+@overflow(wrap)
+pub fn Twister.next(mut t: Twister) -> u32 {
+    if t.index == 624 {
+        for i in 0..624 {
+            let y = (t.state[i] & 0x8000_0000) | (t.state[(i + 1) % 624] & 0x7fff_ffff)
+            t.state[i] = t.state[(i + 397) % 624] ^ (y >> 1) ^ ((y & 1) * 0x9908_b0df)
+        }
+        t.index = 0
+    }
+    let x = t.state[t.index]
+    t.index += 1
+    x ^= x >> 11
+    x ^= (x << 7) & 0x9d2c_5680
+    x ^= (x << 15) & 0xefc6_0000
+    x ^ (x >> 18)
+}
+
+/// Design an all-pass filter with a random phase at every frequency. The seed gives different filters.
+pub fn design_decorrelator(seed: u32, size: u64) -> Vec<f64> {
+    // The spectrum has a magnitude of 1 everywhere, a phase of 0 at 0 Hz and at half the sample rate, and the mirrored
+    // phases above that which make the filter real
+    let tau = 2.0 * std.f64.PI
+    let random = Twister.new(seed)
+    let real: Vec<f64> = Vec.filled(size, 0.0)
+    let imaginary: Vec<f64> = Vec.filled(size, 0.0)
+    let half = size / 2
+    real[0] = 1.0
+    real[half] = 1.0
+    for i in 1..half {
+        let phase = tau * (random.next().to_f64() / 4_294_967_296.0)
+        real[i] = phase.cos()
+        imaginary[i] = phase.sin()
+    }
+    for i in 0..half {
+        real[half + i] = real[half - i]
+        imaginary[half + i] = 0.0 - imaginary[half - i]
+    }
+
+    // Inverse Fourier transform, summed directly as the filters are short and designed once
+    let cos: Vec<f64> = []
+    let sin: Vec<f64> = []
+    for i in 0..size {
+        cos.push((tau * i.to_f64() / size.to_f64()).cos())
+        sin.push((tau * i.to_f64() / size.to_f64()).sin())
+    }
+    let filter: Vec<f64> = []
+    for t in 0..size {
+        let sum: f64 = 0.0
+        for k in 0..size {
+            // The real part of the spectrum at k times exp(2 pi j k t / size)
+            let turn = k * t % size
+            sum += real[k] * cos[turn] - imaginary[k] * sin[turn]
+        }
+        filter.push(sum / size.to_f64())
+    }
+    filter
+}
+
+/// One filter per channel of the layout. The seed of a channel's filter is the place of its name among the sorted names.
+pub fn layout_decorrelators(layout: Layout) -> Vec<Vec<f32>> {
+    let names: Vec<str> = []
+    for s in layout.speakers { names.push(s.name.clone()) }
+    names.sort()
+    let filters: Vec<Vec<f32>> = []
+    for s in layout.speakers {
+        let seed: u64 = 0
+        for i in 0..names.len() {
+            if names[i] == s.name { seed = i }
+        }
+        let filter: Vec<f32> = []
+        for tap in design_decorrelator(seed.to_u32(), DECORRELATOR_LENGTH) { filter.push(tap.to_f32()) }
+        filters.push(filter)
+    }
+    filters
+}

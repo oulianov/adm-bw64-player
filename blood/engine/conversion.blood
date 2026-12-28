@@ -1,0 +1,148 @@
+// Port of libear src/conversion.cpp and include/ear/conversion.hpp: conversions between the Cartesian and polar forms of
+// object metadata, from Recommendation ITU-R BS.2127 section 10. These are not the plain geometric conversions: the
+// corners of the Cartesian room are the 5.0 loudspeakers.
+namespace ear
+
+/// A slice of the horizontal plane between two neighbouring corners of the mapping: polar azimuths between its ends
+/// correspond to points between its Cartesian ends.
+@derive(Copy)
+priv struct Sector {
+    polar_start: f64
+    polar_end: f64
+    cart_start: Vec3
+    cart_end: Vec3
+}
+
+priv const SECTORS: [Sector; 5] = [
+    Sector { polar_start: 0.0, polar_end: -30.0, cart_start: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, cart_end: Vec3 { x: 1.0, y: 1.0, z: 0.0 } },
+    Sector { polar_start: -30.0, polar_end: -110.0, cart_start: Vec3 { x: 1.0, y: 1.0, z: 0.0 }, cart_end: Vec3 { x: 1.0, y: -1.0, z: 0.0 } },
+    Sector { polar_start: -110.0, polar_end: 110.0, cart_start: Vec3 { x: 1.0, y: -1.0, z: 0.0 }, cart_end: Vec3 { x: -1.0, y: -1.0, z: 0.0 } },
+    Sector { polar_start: 110.0, polar_end: 30.0, cart_start: Vec3 { x: -1.0, y: -1.0, z: 0.0 }, cart_end: Vec3 { x: -1.0, y: 1.0, z: 0.0 } },
+    Sector { polar_start: 30.0, polar_end: 0.0, cart_start: Vec3 { x: -1.0, y: 1.0, z: 0.0 }, cart_end: Vec3 { x: 0.0, y: 1.0, z: 0.0 } },
+]
+
+// Elevation of the top of the room's walls in polar coordinates, and as seen from the centre of the room
+priv const WALL_TOP: f64 = 30.0
+priv const WALL_TOP_SEEN: f64 = 45.0
+
+priv fn radians(degrees: f64) -> f64 { degrees / DEGREES }
+
+priv fn sign(x: f64) -> f64 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 } }
+
+priv fn azimuth_to_linear(left: f64, right: f64, azimuth: f64) -> f64 {
+    let mid = (left + right) / 2.0
+    let range = right - mid
+    let gain = 0.5 + 0.5 * radians(azimuth - mid).tan() / radians(range).tan()
+    gain.atan2(1.0 - gain) * (2.0 / std.f64.PI)
+}
+
+priv fn linear_to_azimuth(left: f64, right: f64, x: f64) -> f64 {
+    let mid = (left + right) / 2.0
+    let range = right - mid
+    let gain_left = (x * (std.f64.PI / 2.0)).cos()
+    let gain_right = (x * (std.f64.PI / 2.0)).sin()
+    let gain = gain_right / (gain_left + gain_right)
+    mid + (2.0 * (gain - 0.5) * radians(range).tan()).atan() * DEGREES
+}
+
+/// The Cartesian position that means the same place as a polar one.
+pub fn Polar.to_cube(p: Polar) -> Vec3 {
+    let radius = p.distance
+    let z = 0.0
+    if p.elevation.abs() > WALL_TOP {
+        let seen = WALL_TOP_SEEN + (90.0 - WALL_TOP_SEEN) * (p.elevation.abs() - WALL_TOP) / (90.0 - WALL_TOP)
+        z = p.distance * sign(p.elevation)
+        radius = p.distance * radians(90.0 - seen).tan()
+    } else {
+        z = radians(WALL_TOP_SEEN * p.elevation / WALL_TOP).tan() * p.distance
+    }
+    for s in SECTORS {
+        if inside_angle_range(p.azimuth, s.polar_end, s.polar_start, 0.0) {
+            let azimuth = relative_angle(s.polar_end, p.azimuth)
+            let left = relative_angle(s.polar_end, s.polar_start)
+            let along = azimuth_to_linear(left, s.polar_end, azimuth)
+            let flat = s.cart_start.add(s.cart_end.sub(s.cart_start).scaled(along)).scaled(radius)
+            return Vec3 { x: flat.x, y: flat.y, z }
+        }
+    }
+    Vec3 { x: 0.0, y: radius, z }
+}
+
+/// The polar position that means the same place as a Cartesian one.
+pub fn Vec3.cube_to_polar(p: Vec3) -> Polar {
+    let epsilon = 1e-10
+    if p.x.abs() < epsilon && p.y.abs() < epsilon {
+        if p.z.abs() < epsilon { return Polar { azimuth: 0.0, elevation: 0.0, distance: 0.0 } }
+        return Polar { azimuth: 0.0, elevation: sign(p.z) * 90.0, distance: p.z.abs() }
+    }
+    let azimuth = (Vec3 { x: p.x, y: p.y, z: 0.0 }).azimuth()
+    for s in SECTORS {
+        if inside_angle_range(azimuth, s.cart_end.azimuth(), s.cart_start.azimuth(), 0.0) {
+            // How much of the sector's start and end corners add up to the horizontal position
+            let determinant = s.cart_start.x * s.cart_end.y - s.cart_start.y * s.cart_end.x
+            let start = (p.x * s.cart_end.y - p.y * s.cart_end.x) / determinant
+            let end = (p.y * s.cart_start.x - p.x * s.cart_start.y) / determinant
+            let radius = start + end
+
+            let left = relative_angle(s.polar_end, s.polar_start)
+            let polar = relative_angle(-180.0, linear_to_azimuth(left, s.polar_end, end / radius))
+            let seen = (p.z / radius).atan() * DEGREES
+            if seen.abs() > WALL_TOP_SEEN {
+                let elevation = WALL_TOP + (90.0 - WALL_TOP) * (seen.abs() - WALL_TOP_SEEN) / (90.0 - WALL_TOP_SEEN)
+                return Polar { azimuth: polar, elevation: sign(seen) * elevation, distance: p.z.abs() }
+            }
+            return Polar { azimuth: polar, elevation: WALL_TOP * seen / WALL_TOP_SEEN, distance: radius }
+        }
+    }
+    p.to_polar()
+}
+
+/// The Cartesian size of a polar extent for a source at the front: X, Y and Z sizes.
+priv fn front_size(width: f64, height: f64, depth: f64) -> Vec3 {
+    let x = if width < 180.0 { radians(width / 2.0).sin() } else { 1.0 }
+    let y_width = (1.0 - radians(width / 2.0).cos()) / 2.0
+    let z = if height < 180.0 { radians(height / 2.0).sin() } else { 1.0 }
+    let y_height = (1.0 - radians(height / 2.0).cos()) / 2.0
+    Vec3 { x, y: y_width.max(y_height.max(depth)), z }
+}
+
+/// The polar form of an object's metadata: the position and extent of a Cartesian block are converted, a polar block is
+/// returned unchanged.
+pub fn ObjectMetadata.to_polar(m: ObjectMetadata) -> ObjectMetadata {
+    if !m.cartesian { return m }
+    let polar = m.cube.cube_to_polar()
+
+    // The size of the extent along each axis of a coordinate system that faces the source
+    let (ax, ay, az) = local_axes(polar.azimuth, polar.elevation)
+    let x = Vec3.of(ax.x * m.width, ax.y * m.depth, ax.z * m.height).norm()
+    let y = Vec3.of(ay.x * m.width, ay.y * m.depth, ay.z * m.height).norm()
+    let z = Vec3.of(az.x * m.width, az.y * m.depth, az.z * m.height).norm()
+
+    let width_x = 2.0 * x.asin() * DEGREES
+    let from_y = 2.0 * (1.0 - 2.0 * y).acos() * DEGREES
+    let width = width_x + x * (from_y - width_x).max(0.0)
+    let height_z = 2.0 * z.asin() * DEGREES
+    let height = height_z + z * (from_y - height_z).max(0.0)
+    // Depth is the part of the Y size that the width and height do not account for
+    let depth = (y - front_size(width, height, 0.0).y).max(0.0)
+    ObjectMetadata { polar, cartesian: false, width, height, depth, ..m }
+}
+
+/// The Cartesian form of an object's metadata: the position and extent of a polar block are converted, a Cartesian block
+/// is returned unchanged.
+pub fn ObjectMetadata.to_cartesian(m: ObjectMetadata) -> ObjectMetadata {
+    if m.cartesian { return m }
+    let front = front_size(m.width, m.height, m.depth)
+    let (ax, ay, az) = local_axes(m.polar.azimuth, m.polar.elevation)
+    let x = ax.scaled(front.x)
+    let y = ay.scaled(front.y)
+    let z = az.scaled(front.z)
+    ObjectMetadata {
+        cube: m.polar.to_cube()
+        cartesian: true
+        width: Vec3.of(x.x, y.x, z.x).norm()
+        height: Vec3.of(x.z, y.z, z.z).norm()
+        depth: Vec3.of(x.y, y.y, z.y).norm()
+        ..m
+    }
+}

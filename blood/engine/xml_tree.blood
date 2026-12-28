@@ -1,0 +1,296 @@
+// The tree of an XML document over its own text, so that a file's metadata can be shown, searched, and written back with
+// everything that was not edited left byte for byte as it was.
+namespace ear
+
+/// No node: the parent of the root, the child of an empty element, the next sibling of the last one.
+pub const NO_NODE: u32 = 0xffff_ffff
+
+/// An element, as positions in the text.
+@derive(Copy)
+priv struct XmlNode {
+    /// The opening tag
+    open: xml.Token
+    /// The closing tag, or the end of the opening one for an element without content
+    close_start: u32
+    close_end: u32
+    parent: u32
+    child: u32
+    next: u32
+    /// Holds nothing but text
+    plain: bool
+}
+
+pub struct XmlTree {
+    /// The document, in UTF-8.
+    pub text: Vec<u8>
+    priv nodes: Vec<XmlNode>
+}
+
+pub enum AdmError {
+    /// The metadata of a file is malformed.
+    Invalid { message: str }
+    /// The file is fine, but not something the player can render.
+    Unsupported { message: str }
+}
+
+pub fn XmlTree.empty() -> XmlTree { XmlTree { text: [], nodes: [] } }
+
+/// Read a document of at most 4 GB. The text may start with a byte order mark and be padded with zeros.
+pub fn XmlTree.parse(bytes: [u8]) -> XmlTree fails { AdmError } {
+    let from: u64 = if bytes.starts_with([0xef, 0xbb, 0xbf]) { 3 } else { 0 }
+    let to = bytes.len()
+    while from < to && (bytes[from] == 0 || std.text.is_ascii_space(bytes[from])) { from += 1 }
+    while to > from && (bytes[to - 1] == 0 || std.text.is_ascii_space(bytes[to - 1])) { to -= 1 }
+    if to - from >= 0xffff_ffff { fail AdmError.Unsupported { message: "The ADM metadata is too large." } }
+    let text: Vec<u8> = []
+    if std.bytes.is_valid_utf8(bytes[from..to]) { text.push_bytes(bytes[from..to]) } else { text.push_str(std.text.from_utf8_lossy(bytes[from..to])) }
+
+    let nodes: Vec<XmlNode> = []
+    let open: Vec<u32> = []
+    // The last element read inside each open one, to link its next sibling to
+    let last: Vec<u32> = []
+    let scanner = xml.Scanner.with_options(xml.Options { max_token_bytes: 0x1_0000_0000, max_buffer_bytes: 0x2_0000_0000 })
+    scanner.push(text)
+    scanner.finish()
+    loop {
+        let step = scanner.next() catch { e => fail AdmError.Invalid { message: "The ADM metadata is not well-formed XML (${fault_of(e)})." } }
+        let token = match step {
+            .Token { token } => token,
+            .NeedMore | .Eof => break,
+        }
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                let depth = open.len()
+                if depth == 0 && !nodes.is_empty() { fail AdmError.Invalid { message: "The ADM metadata has more than one root element." } }
+                let index = nodes.len().to_u32()
+                let parent = if depth == 0 { NO_NODE } else { open[depth - 1] }
+                nodes.push(XmlNode { open: token, close_start: token.end.to_u32(), close_end: token.end.to_u32(), parent, child: NO_NODE, next: NO_NODE, plain: true })
+                if parent != NO_NODE {
+                    nodes[parent.to_u64()].plain = false
+                    let before = last[depth - 1]
+                    if before == NO_NODE { nodes[parent.to_u64()].child = index } else { nodes[before.to_u64()].next = index }
+                    last[depth - 1] = index
+                }
+                if token.kind is .StartTag {
+                    open.push(index)
+                    last.push(NO_NODE)
+                }
+            },
+            .EndTag => {
+                let .Some(index) = open.try_pop() else { fail AdmError.Invalid { message: "The ADM metadata closes an element it did not open." } }
+                let _ = last.try_pop()
+                let started = nodes[index.to_u64()].open
+                if !std.bytes.eq(started.qualified(text), token.qualified(text)) {
+                    let name = std.text.from_utf8_lossy(started.qualified(text))
+                    fail AdmError.Invalid { message: "The element $name of the ADM metadata is not closed." }
+                }
+                nodes[index.to_u64()].close_start = token.start.to_u32()
+                nodes[index.to_u64()].close_end = token.end.to_u32()
+            },
+            .Cdata | .Comment | .Pi => {
+                if !open.is_empty() { nodes[open[open.len() - 1].to_u64()].plain = false }
+            },
+            .Text | .Declaration => {},
+        }
+    }
+    if !open.is_empty() || nodes.is_empty() { fail AdmError.Invalid { message: "The ADM metadata ends in the middle of an element." } }
+    XmlTree { text, nodes }
+}
+
+priv fn fault_of(e: xml.Error) -> str {
+    match e {
+        .Malformed { at, .. } => "at byte $at",
+        .Truncated { at } => "cut short at byte $at",
+        .TooLarge { at, .. } | .TooManyAttributes { at, .. } => "too large at byte $at",
+        .WrongState { at } => "at byte $at",
+    }
+}
+
+/// Number of elements, which are numbered in document order from 0, the root.
+pub fn XmlTree.len(t: XmlTree) -> u64 { t.nodes.len() }
+
+/// The first element inside another, or `NO_NODE`.
+@inline
+pub fn XmlTree.child(t: XmlTree, node: u32) -> u32 { t.nodes[node.to_u64()].child }
+
+/// The element after another in the same parent, or `NO_NODE`.
+@inline
+pub fn XmlTree.next(t: XmlTree, node: u32) -> u32 { t.nodes[node.to_u64()].next }
+
+@inline
+pub fn XmlTree.parent(t: XmlTree, node: u32) -> u32 { t.nodes[node.to_u64()].parent }
+
+/// Whether an element has this name, whatever its namespace.
+@inline
+pub fn XmlTree.named(t: XmlTree, node: u32, name: str) -> bool { t.nodes[node.to_u64()].open.named(t.text, name) }
+
+/// The name of an element without its namespace.
+pub fn XmlTree.name(t: XmlTree, node: u32) -> str { std.text.from_utf8_lossy(t.nodes[node.to_u64()].open.local(t.text)) }
+
+/// The value of an attribute, without the spaces around it.
+pub fn XmlTree.attribute(t: XmlTree, node: u32, name: str) -> Option<str> {
+    let .Some(found) = t.nodes[node.to_u64()].open.attr(t.text, name) else { return .None }
+    .Some(found.value(t.text).trim())
+}
+
+/// The names and values of all attributes of an element.
+pub fn XmlTree.attributes(t: XmlTree, node: u32) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    let each = t.nodes[node.to_u64()].open.attrs(t.text)
+    while each.next(t.text) is .Some(a) { found.push((std.text.from_utf8_lossy(a.qualified(t.text)), a.value(t.text))) }
+    found
+}
+
+/// The text inside an element, without the spaces around it.
+pub fn XmlTree.value(t: XmlTree, node: u32) -> str {
+    let n = t.nodes[node.to_u64()]
+    let content = t.text.view_of()[n.open.end..n.close_start.to_u64()]
+    if n.plain { return xml.decode(content).trim() }
+    // Text around other elements, comments or in CDATA sections
+    let whole = ""
+    let scanner = xml.Scanner.new()
+    scanner.push(content)
+    scanner.finish()
+    loop {
+        let step = scanner.next() catch { _ => break }
+        match step {
+            .Token { token } => {
+                if token.kind is .Text { whole.push(xml.decode(token.content(content))) }
+                if token.kind is .Cdata { whole.push(std.text.from_utf8_lossy(token.content(content))) }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    whole.trim()
+}
+
+/// Where an element starts in the text, where its content starts and ends, and where it ends itself.
+pub fn XmlTree.span(t: XmlTree, node: u32) -> (u64, u64, u64, u64) {
+    let n = t.nodes[node.to_u64()]
+    (n.open.start, n.open.end, n.close_start.to_u64(), n.close_end.to_u64())
+}
+
+/// Whether an element is written as a single tag, like `<a/>`.
+pub fn XmlTree.is_single_tag(t: XmlTree, node: u32) -> bool { t.nodes[node.to_u64()].open.kind is .EmptyTag }
+
+/// The only child with this name, or `NO_NODE`. Elements that hold one value must not be repeated.
+pub fn XmlTree.single(t: XmlTree, node: u32, name: str) -> u32 fails { AdmError } {
+    let found = NO_NODE
+    let at = t.child(node)
+    while at != NO_NODE {
+        if t.named(at, name) {
+            if found != NO_NODE { fail t.error(node, "multiple $name elements") }
+            found = at
+        }
+        at = t.next(at)
+    }
+    found
+}
+
+/// The text of all children with this name.
+pub fn XmlTree.references(t: XmlTree, node: u32, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let at = t.child(node)
+    while at != NO_NODE {
+        if t.named(at, name) { found.push(t.value(at)) }
+        at = t.next(at)
+    }
+    found
+}
+
+/// The text of the only child with this name.
+pub fn XmlTree.text_of(t: XmlTree, node: u32, name: str) -> Option<str> fails { AdmError } {
+    let child = t.single(node, name)?
+    if child == NO_NODE { .None } else { .Some(t.value(child)) }
+}
+
+pub fn XmlTree.required(t: XmlTree, node: u32, name: str) -> str fails { AdmError } {
+    let .Some(value) = t.attribute(node, name) else { fail t.error(node, "missing attribute $name") }
+    value
+}
+
+pub fn XmlTree.number(t: XmlTree, node: u32, text: str) -> f64 fails { AdmError } {
+    std.num.parse_f64(text.trim()) catch { _ => fail t.error(node, "'$text' is not a number") }
+}
+
+/// The number in the only child with this name.
+pub fn XmlTree.number_of(t: XmlTree, node: u32, name: str) -> Option<f64> fails { AdmError } {
+    let child = t.single(node, name)?
+    if child == NO_NODE { return .None }
+    .Some(t.number(child, t.value(child))?)
+}
+
+pub fn XmlTree.integer_of(t: XmlTree, node: u32, name: str) -> Option<i64> fails { AdmError } {
+    let child = t.single(node, name)?
+    if child == NO_NODE { return .None }
+    let text = t.value(child)
+    .Some(std.num.parse_i64(text) catch { _ => fail t.error(child, "'$text' is not a whole number") })
+}
+
+/// The 0 or 1 in the only child with this name.
+pub fn XmlTree.flag_of(t: XmlTree, node: u32, name: str) -> Option<bool> fails { AdmError } {
+    let child = t.single(node, name)?
+    if child == NO_NODE { return .None }
+    let text = t.value(child)
+    if text == "1" { return .Some(true) }
+    if text != "0" { fail t.error(child, "'$text' is not 0 or 1") }
+    .Some(false)
+}
+
+/// The gain element in an element as a linear gain; BS.2076-2 allows decibels with gainUnit="dB".
+pub fn XmlTree.gain_of(t: XmlTree, node: u32) -> f64 fails { AdmError } {
+    let child = t.single(node, "gain")?
+    if child == NO_NODE { return 1.0 }
+    let value = t.number(child, t.value(child))?
+    let unit = t.attribute(child, "gainUnit") ?? "linear"
+    if unit == "dB" { return 10.0f64.pow(value / 20.0) }
+    if unit != "linear" { fail t.error(child, "unknown gainUnit $unit") }
+    value
+}
+
+/// Seconds from an ADM time in an attribute: hh:mm:ss.zzzzz, or hh:mm:ss.zzzzzSfffff where zzzzz counts samples at the
+/// rate fffff.
+pub fn XmlTree.time_of(t: XmlTree, node: u32, name: str) -> Option<f64> fails { AdmError } {
+    let .Some(text) = t.attribute(node, name) else { return .None }
+    let .Some(time) = parse_time(text) else { fail t.error(node, "cannot parse the time '$text'") }
+    .Some(time)
+}
+
+pub fn parse_time(text: str) -> Option<f64> {
+    let first = text.find(":") catch { _ => return .None }
+    let second = text.find_from(":", first + 1) catch { _ => return .None }
+    let hours = std.num.parse_u64(text[0..first]) catch { _ => return .None }
+    let minutes = std.num.parse_u64(text[first + 1..second]) catch { _ => return .None }
+    let seconds: view str = text[second + 1..]
+    let start = ((hours * 60 + minutes) * 60).to_f64()
+    let rate = seconds.find("S") catch { _ => {
+        for i in 0..seconds.len() {
+            if !std.text.is_ascii_digit(seconds.byte(i)) && seconds.byte(i) != '.' { return .None }
+        }
+        let value = std.num.parse_f64(seconds) catch { _ => return .None }
+        return .Some(start + value)
+    } }
+    let dot = seconds.find(".") catch { _ => return .None }
+    if dot == 0 || dot > rate { return .None }
+    let whole = std.num.parse_u64(seconds[0..dot]) catch { _ => return .None }
+    let numerator = std.num.parse_u64(seconds[dot + 1..rate]) catch { _ => return .None }
+    let denominator = std.num.parse_u64(seconds[rate + 1..]) catch { _ => return .None }
+    if denominator == 0 { return .None }
+    .Some(start + whole.to_f64() + numerator.to_f64() / denominator.to_f64())
+}
+
+/// An error that names the element, and the ADM element with an ID it belongs to.
+pub fn XmlTree.error(t: XmlTree, node: u32, message: str) -> AdmError {
+    let name = t.name(node)
+    let owner = node
+    while owner != NO_NODE {
+        let kind = t.name(owner)
+        let id = t.attribute(owner, "${kind}ID") ?? (t.attribute(owner, "UID") ?? "")
+        if id != "" {
+            let place = if owner == node { "$name $id" } else { "$name of $kind $id" }
+            return AdmError.Invalid { message: "ADM $place: $message." }
+        }
+        owner = t.parent(owner)
+    }
+    AdmError.Invalid { message: "ADM $name: $message." }
+}

@@ -1,0 +1,129 @@
+// Edits written to a file must come back from it: the scene of the new metadata is the scene that was heard.
+namespace ear
+
+priv const FORMAT: AudioFormat = AudioFormat { sample_rate: 48000, bits: 24, length: 480000 }
+
+priv fn channel_of(item: Item) -> Option<u64> {
+    match item {
+        .Object { channel, .. } | .Bed { channel, .. } => .Some(channel),
+        .Hoa { .. } => .None,
+    }
+}
+
+priv fn place_of(m: ObjectMetadata) -> Vec3 { if m.cartesian { m.cube } else { m.polar.to_cube() } }
+
+priv fn distance(a: Vec3, b: Vec3) -> f64 { Vec3.of(a.x - b.x, a.y - b.y, a.z - b.z).norm() }
+
+/// Check that the scene has these items, in any order.
+priv fn has_items(scene: Scene, items: Vec<Item>) needs { std.test.Asserts } {
+    std.test.assert_eq("number of items", scene.items.len(), items.len())
+    for wanted in items {
+        let .Some(channel) = channel_of(wanted) else { continue }
+        for got in scene.items {
+            if channel_of(got) != .Some(channel) { continue }
+            match wanted {
+                .Object { blocks, .. } => {
+                    let .Object { blocks: actual, .. } = got else {
+                        std.test.fail_msg("channel $channel is not an object")
+                        return
+                    }
+                    std.test.assert_eq("blocks of channel $channel", actual.len(), blocks.len())
+                    for i in 0..blocks.len() {
+                        let a = actual[i]
+                        let b = blocks[i]
+                        std.test.assert_msg(distance(place_of(a.metadata), place_of(b.metadata)) < 1e-5, "block $i of channel $channel is at ${place_of(a.metadata)}, not ${place_of(b.metadata)}")
+                        std.test.assert_msg(a.metadata.cartesian == b.metadata.cartesian, "coordinates of channel $channel")
+                        std.test.assert_msg((a.metadata.gain - b.metadata.gain).abs() < 1e-5, "gain of channel $channel")
+                        std.test.assert_msg((a.metadata.diffuse - b.metadata.diffuse).abs() < 1e-5, "diffuseness of channel $channel")
+                        std.test.assert_msg((a.metadata.width - b.metadata.width).abs() < 1e-5, "width of channel $channel: ${a.metadata.width}, not ${b.metadata.width}")
+                        std.test.assert_msg(((a.start ?? 0.0) - (b.start ?? 0.0)).abs() < 1e-5, "times of channel $channel")
+                    }
+                },
+                .Bed { metadata, .. } => {
+                    let .Bed { metadata: actual, .. } = got else {
+                        std.test.fail_msg("channel $channel is not a bed channel")
+                        return
+                    }
+                    std.test.assert_msg((actual.position.a - metadata.position.a).abs() < 1e-9 && (actual.position.b - metadata.position.b).abs() < 1e-9, "position of bed channel $channel")
+                },
+                .Hoa { .. } => {},
+            }
+        }
+    }
+}
+
+priv fn applied(scene: Scene, edits: Vec<Edit>) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for i in 0..edits.len() { items.push(edits[i].apply(scene.items[i])) }
+    items
+}
+
+priv fn varied_edits(scene: Scene) -> Vec<Edit> {
+    let edits: Vec<Edit> = []
+    for i in 0..scene.items.len() {
+        edits.push(match i % 4 {
+            0 => Edit { position: .Some(Vec3.of(0.25, -0.5, 0.75)) },
+            1 => Edit { position: .Some(Vec3.of(-0.2, 0.1, 0.3)), keep_movement: true, gain: 0.5 },
+            2 => Edit { extent: .Some(0.4), diffuse: .Some(0.3) },
+            _ => Edit {},
+        })
+    }
+    edits
+}
+
+/// Edit every item of a fixture in a different way, write its metadata, and read it again.
+priv fn write_and_read(name: str) needs { std.sys.Fs, std.test.Asserts } fails { Error, AdmError } {
+    let scene = fixture_scene(name, [])?
+    let edits = varied_edits(scene)
+    let chunks = scene.edited_adm(edits, [], FORMAT)?
+    let again = Scene.load(chunks.axml, chunks.chna, common_definitions()?, scene.channels, scene.sample_rate, 0)?
+    has_items(again, applied(scene, edits))
+}
+
+test "edits of a scene come back from the metadata written for it" {
+    provide { std.sys.Host } {
+        for name in ["scene", "dodo_51", "dodo_71", "dodo_712", "programmes"] {
+            write_and_read(name) catch {
+                AdmError.Invalid { message } | AdmError.Unsupported { message } => std.test.fail_msg("$name: $message"),
+                _ => std.test.fail_msg("$name: no fixture"),
+            }
+        }
+    }
+}
+
+test "a plain WAVE gets metadata with a bed and the moved channels as objects" {
+    provide { std.sys.Host } {
+        let layouts: Vec<(u64, u32)> = [(2, 0), (6, 0x3f), (8, 0x63f), (10, 0x2d03f), (12, 0x2d63f), (3, 0x103)]
+        for (channels, mask) in layouts {
+            try {
+                let scene = Scene.load([], [], common_definitions()?, channels, 48000, mask)?
+                let edits: Vec<Edit> = Vec.filled(scene.items.len(), Edit {})
+                let still = scene.edited_adm(edits, [], FORMAT)?
+                has_items(Scene.load(still.axml, still.chna, common_definitions()?, channels, 48000, 0)?, scene.items)
+                edits[1] = Edit { position: .Some(Vec3.of(0.5, 0.2, 1.0)), extent: .Some(0.2) }
+                let moved = scene.edited_adm(edits, [], FORMAT)?
+                has_items(Scene.load(moved.axml, moved.chna, common_definitions()?, channels, 48000, 0)?, applied(scene, edits))
+            } catch {
+                AdmError.Invalid { message } | AdmError.Unsupported { message } => std.test.fail_msg("$channels channels: $message"),
+                _ => std.test.fail_msg("no common definitions"),
+            }
+        }
+    }
+}
+
+test "metadata without edits is not touched, and an edit changes its own elements only" {
+    provide { std.sys.Host } {
+        try {
+            let scene = fixture_scene("scene", [])?
+            let edits: Vec<Edit> = Vec.filled(scene.items.len(), Edit {})
+            let same = scene.edited_adm(edits, [], FORMAT)?
+            std.test.assert_msg(std.bytes.eq(same.axml, scene.adm.xml.text), "the document is the same")
+        } catch { _ => std.test.fail_msg("no fixture") }
+    }
+}
+
+test "ADM times" {
+    std.test.assert_eq_str("zero", adm_time(0.0), "00:00:00.00000")
+    std.test.assert_eq_str("rounded", adm_time(3725.123456), "01:02:05.12346")
+    std.test.assert_eq_str("carried", adm_time(59.999999), "00:01:00.00000")
+}

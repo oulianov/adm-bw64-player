@@ -1,0 +1,302 @@
+// The thread that renders. It keeps a little sound ready for the device, and does what the window orders in between.
+namespace desktop
+
+/// The sound device. Only the thread that renders controls it; what was written and played can be asked for on any thread.
+pub shareable service Speaker {
+    /// Answers how many channels it takes: as many as wanted, 2 when it has fewer than that, 0 when there is no device.
+    fn open(rate: u32, channels: u32, mask: u32) -> u32
+    fn close()
+    fn device_channels() -> u32
+    fn write(samples: [f32])
+    /// Forget what was written and is not played yet.
+    fn clear()
+    /// Samples of each channel since it was opened.
+    fn written() -> u64
+    fn played() -> u64
+    fn run(on: bool)
+    fn gain(gain: f32)
+}
+
+/// speaker.c and place.c
+pub shareable extern service System {
+    fn open(rate: u32, channels: u32, mask: u32) -> u32 = "adm_speaker_open"
+    fn close() = "adm_speaker_close"
+    fn device_channels() -> u32 = "adm_speaker_device_channels"
+    fn write(samples: [f32]) = "adm_speaker_write"
+    fn clear() = "adm_speaker_clear"
+    fn written() -> u64 = "adm_speaker_written"
+    fn played() -> u64 = "adm_speaker_played"
+    fn run(on: bool) = "adm_speaker_run"
+    fn gain(gain: f32) = "adm_speaker_gain"
+    fn own_path(mut into: [u8]) -> u64 = "adm_own_path"
+}
+
+pub layer Speaker.Live: Speaker needs { System } {
+    fn open(rate: u32, channels: u32, mask: u32) -> u32 { System.open(rate, channels, mask) }
+    fn close() { System.close() }
+    fn device_channels() -> u32 { System.device_channels() }
+    fn write(samples: [f32]) { System.write(samples) }
+    fn clear() { System.clear() }
+    fn written() -> u64 { System.written() }
+    fn played() -> u64 { System.played() }
+    fn run(on: bool) { System.run(on) }
+    fn gain(gain: f32) { System.gain(gain) }
+}
+
+/// What to play.
+@derive(Eq)
+pub enum Choice {
+    Demo
+    File { path: str }
+}
+
+pub enum Order {
+    Open { choice: Choice }
+    Seek { sample: u64 }
+    Output { index: u64, mode: ear.RenderMode }
+    Edit { item: u64, edit: ear.Edit }
+    Listen { channels: Vec<u8> }
+    Head { yaw: f64, pitch: f64 }
+    Run { on: bool }
+    Gain { gain: f64 }
+    Quit
+}
+
+/// A file that was opened, for the window to show.
+pub struct Opened {
+    pub choice: Choice
+    pub info: player.FileInfo
+    pub axml: Vec<u8>
+    pub chna: Vec<u8>
+}
+
+/// A block on its way to the device: the sample it starts at there and in the file, and how loud the channels are.
+pub struct Mark { pub at: u64, pub position: u64, pub levels: Vec<f32> }
+
+/// What the window hears from this thread.
+pub struct News {
+    pub opened: Vec<Opened> = []
+    pub notices: Vec<str> = []
+    pub marks: Vec<Mark> = []
+    /// Where the file ends at the device, once that is rendered.
+    pub end: Option<u64> = .None
+}
+
+/// Blocks that are kept ready. A change is heard after them, a tenth of a second.
+priv const READY: u64 = 4
+
+/// What stays when another file is opened.
+priv struct Deck {
+    output: u64 = 0
+    mode: ear.RenderMode = ear.RenderMode.Bear
+    /// Channels the device plays.
+    channels: u64 = 0
+    /// How to mix down to two channels when the device has too few for the output.
+    fold: Vec<[f32; 2]> = []
+    running: bool = false
+}
+
+/// Play what the window chooses, one after the other, until it is closed.
+pub fn render_loop(data: ear.EngineData, orders: std.sync.Channel<Order>, news: std.sync.Shared<std.sync.Mutex<News>>) needs { std.sys.Fs, Speaker } {
+    let deck = Deck {}
+    let choice = next_choice(orders)
+    while move choice is .Some(now) {
+        choice = match now {
+            .Demo => play_demo(data, mut deck, orders, news),
+            .File { path } => play_file(data, path, mut deck, orders, news),
+        }
+    }
+    Speaker.close()
+}
+
+priv fn play_demo(data: ear.EngineData, mut deck: Deck, orders: std.sync.Channel<Order>, news: std.sync.Shared<std.sync.Mutex<News>>) -> Option<Choice> needs { std.sys.Fs, Speaker } {
+    let song = demo.Song.new(data.common_definitions) catch { e => return refused(message_of(e), orders, news) }
+    provide { media.io.Source = demo.Source.Song(song, 0) } {
+        play(data, Choice.Demo, mut deck, orders, news) catch { e => refused(message_of(e), orders, news) }
+    }
+}
+
+priv fn play_file(data: ear.EngineData, path: str, mut deck: Deck, orders: std.sync.Channel<Order>, news: std.sync.Shared<std.sync.Mutex<News>>) -> Option<Choice> needs { std.sys.Fs, Speaker } {
+    try {
+        provide { media.io.Source = media.io.fs.Source.File(path) } { play(data, Choice.File { path: path.clone() }, mut deck, orders, news)? }
+    } catch {
+        ear.AdmError.Invalid { message } | ear.AdmError.Unsupported { message } => refused("${name_of(path)}: $message", orders, news),
+        _ => refused("${name_of(path)} could not be opened.", orders, news),
+    }
+}
+
+priv fn message_of(e: ear.AdmError) -> str { match e { .Invalid { message } | .Unsupported { message } => message.clone() } }
+
+/// The last part of a path.
+pub fn name_of(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let start = bytes.len()
+    while start > 0 && bytes[start - 1] != 47 && bytes[start - 1] != 92 { start -= 1 }
+    path[start..].clone()
+}
+
+/// Say why nothing plays, and wait for the next choice.
+priv fn refused(message: str, orders: std.sync.Channel<Order>, news: std.sync.Shared<std.sync.Mutex<News>>) -> Option<Choice> {
+    std.sync.Shared.with_mutex(news) { mut n => n.notices.push(message.clone()) }
+    next_choice(orders)
+}
+
+priv fn next_choice(orders: std.sync.Channel<Order>) -> Option<Choice> {
+    loop {
+        let order = orders.recv() catch { _ => return .None }
+        match move order {
+            .Open { choice } => return .Some(move choice),
+            .Quit => return .None,
+            _ => {},
+        }
+    }
+}
+
+/// Why a file cannot be played, before the one that plays is left for it.
+priv fn trouble_with(data: ear.EngineData, path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        provide { media.io.Source = media.io.fs.Source.File(path) } { let _ = ear.AudioFile.open(data.common_definitions, ear.RENDER_BLOCK)? }
+        .None
+    } catch {
+        ear.AdmError.Invalid { message } | ear.AdmError.Unsupported { message } => .Some("${name_of(path)}: $message"),
+        _ => .Some("${name_of(path)} could not be opened."),
+    }
+}
+
+/// Play the file in the ambient source until another is chosen.
+priv fn play(data: ear.EngineData, move choice: Choice, mut deck: Deck, orders: std.sync.Channel<Order>, news: std.sync.Shared<std.sync.Mutex<News>>) -> Option<Choice>
+    needs { media.io.Source, std.sys.Fs, Speaker } fails { ear.AdmError }
+{
+    let session = ear.Session.open(data, ear.OUTPUTS[deck.output], deck.mode)?
+    let file = session.file
+    let info = player.FileInfo {
+        name: if choice is .File { path } { name_of(path) } else { "Orbit" }, container: file.container(), sample_rate: file.sample_rate
+        channels: file.channels, length: file.length, bits: file.bits(), is_float: file.is_float(), mask: file.mask
+    }
+    let opened = Opened { choice: move choice, info: move info, axml: contents(file.chunk("axml")), chna: contents(file.chunk("chna")) }
+    std.sync.Shared.with_mutex(news) { mut n =>
+        n.opened.push(opened.clone())
+        n.marks = []
+        n.end = .None
+    }
+    deck.connect(session, news)
+    let block: Vec<f32> = []
+    let ended = false
+    while true {
+        let ready = Speaker.written() - Speaker.played()
+        let busy = !ended && deck.channels > 0 && ready < READY * ear.RENDER_BLOCK
+        let order = if busy { at_once(orders) } else { waited(orders) }
+        if order is .Some(given) {
+            let restarts = false
+            match given {
+                .Open { choice: next } => {
+                    let trouble = if next is .File { path } { trouble_with(data, path) } else { Option<str>.None }
+                    let .Some(message) = trouble else {
+                        deck.running = false
+                        Speaker.run(false)
+                        return .Some(next)
+                    }
+                    std.sync.Shared.with_mutex(news) { mut n => n.notices.push(message.clone()) }
+                },
+                .Quit => return .None,
+                .Seek { sample } => {
+                    session.seek(sample)
+                    restarts = true
+                },
+                .Output { index, mode } => {
+                    deck.output = index
+                    deck.mode = mode
+                    let at = Speaker.played()
+                    let position = heard_at(news, at) ?? session.position()
+                    session.set_output(data, ear.OUTPUTS[index], mode)?
+                    session.seek(position)
+                    deck.connect(session, news)
+                    restarts = true
+                },
+                .Edit { item, edit } => session.edit(item, edit),
+                .Listen { channels } => for c in 0..channels.len() {
+                    session.muted[c] = channels[c] & 1 != 0
+                    session.solo[c] = channels[c] & 2 != 0
+                },
+                .Head { yaw, pitch } => session.head = ear.Rotation.of_head(yaw, pitch),
+                .Run { on } => {
+                    deck.running = on
+                    Speaker.run(on)
+                },
+                .Gain { gain } => Speaker.gain(gain.to_f32()),
+            }
+            if restarts {
+                Speaker.clear()
+                ended = false
+                std.sync.Shared.with_mutex(news) { mut n =>
+                    n.marks = []
+                    n.end = .None
+                }
+            }
+            continue
+        }
+        if !busy { continue }
+        let channels = session.channels()
+        if block.len() != ear.RENDER_BLOCK * channels { block = Vec.filled(ear.RENDER_BLOCK * channels, 0.0) }
+        let mark = Mark { at: Speaker.written(), position: session.position(), levels: [] }
+        let got = session.read(mut block)?
+        mark.levels = session.levels.clone()
+        ended = got < ear.RENDER_BLOCK || session.position() >= session.file.length
+        if deck.fold.is_empty() { Speaker.write(block) } else { Speaker.write(folded(block, deck.fold)) }
+        let end = mark.at + got
+        std.sync.Shared.with_mutex(news) { mut n =>
+            n.marks.push(mark.clone())
+            if ended { n.end = .Some(end) }
+        }
+    }
+    .None
+}
+
+priv fn contents(chunk: Option<[u8]>) -> Vec<u8> { if chunk is .Some(data) { data.to_vec() } else { [] } }
+
+priv fn at_once(orders: std.sync.Channel<Order>) -> Option<Order> { match move orders.try_recv() { .Ok(order) => .Some(move order), .Err(_) => .None } }
+
+/// The next order, if one comes within a few milliseconds.
+priv fn waited(orders: std.sync.Channel<Order>) -> Option<Order> {
+    let got = orders.recv_timeout(4_000_000)
+    if move got is .Ok(order) { return .Some(move order) }
+    if orders.is_closed() { .Some(Order.Quit) } else { .None }
+}
+
+/// Which sample of the file the device plays.
+priv fn heard_at(news: std.sync.Shared<std.sync.Mutex<News>>, played: u64) -> Option<u64> {
+    std.sync.Shared.with_mutex(news) { mut n =>
+        let found: Option<u64> = .None
+        for m in n.marks { if m.at <= played { found = .Some(m.position + (played - m.at)) } }
+        found
+    }
+}
+
+/// Open the device for the output of a session.
+priv fn Deck.connect(mut d: Deck, session: ear.Session, news: std.sync.Shared<std.sync.Mutex<News>>) needs { Speaker } {
+    let channels = session.channels()
+    let output = session.output
+    d.channels = Speaker.open(session.file.sample_rate.to_u32(), channels.to_u32(), output.mask).to_u64()
+    d.fold = if d.channels > 0 && d.channels < channels { output.fold() } else { [] }
+    let notice = if d.channels == 0 { "There is no sound device." }
+        else if !d.fold.is_empty() { "This device plays ${Speaker.device_channels()} channels, so ${output.name} is mixed down to 2." }
+        else { session.notice.clone() }
+    std.sync.Shared.with_mutex(news) { mut n => n.notices.push(notice.clone()) }
+    if d.running { Speaker.run(true) }
+}
+
+priv fn folded(block: [f32], gains: [[f32; 2]]) -> Vec<f32> {
+    let channels = gains.len()
+    let pair: Vec<f32> = Vec.with_capacity(block.len() / channels * 2)
+    for i in 0..block.len() / channels {
+        let left: f32 = 0.0
+        let right: f32 = 0.0
+        for c in 0..channels {
+            left += block[i * channels + c] * gains[c][0]
+            right += block[i * channels + c] * gains[c][1]
+        }
+        pair.push(left)
+        pair.push(right)
+    }
+    pair
+}

@@ -1,0 +1,282 @@
+// Port of the C# player's DodoSpread.cs.
+namespace ear
+
+/// Positions and sizes are rounded to this many steps per unit, and nothing is ever quite at 1.
+priv const SPREAD_STEPS: i64 = 32768
+/// What a decorrelated version is given: with the lowered direct sound, the power stays the same.
+priv const DECORRELATED_GAIN: f32 = 0.38729835
+/// The most loudspeakers an object can be handed to.
+priv const MOST_FEEDS: u64 = 32
+
+/// What an object with a size is turned into before it is rendered: a part that stays at the object's own place, and a
+/// part handed to loudspeakers at fixed places around the room, to more of them the larger the object is. Positions are in
+/// the room's own coordinates: x from 0 at the left to 1, y from 0 at the front to 1, z from 0 at the floor to 1.
+priv struct DodoSpread {
+    count: u64
+    /// Per level (floor, ceiling), the rows of loudspeakers from front to back, each from left to right
+    levels: Vec<Vec<Vec<u64>>>
+    /// Whether each loudspeaker hangs from the ceiling, and whether it is one of those of the front wall at the floor
+    high: Vec<bool>
+    front: Vec<bool>
+    /// Positions and heights the tables are for
+    places: u64
+    heights: u64
+    sizes: u64
+    /// The gain of the object's sound in each loudspeaker, and that, with its sign, of the decorrelator's output that each
+    /// loudspeaker gets, as last worked out
+    feeds: Vec<f32>
+    decorrelated: Vec<f32>
+}
+
+pub fn DodoSpread.new(d: DodoData) -> DodoSpread fails { Error } {
+    let speakers = d.size_speakers
+    let count = speakers.len()
+    if count > MOST_FEEDS { fail Error.BadData }
+    let high: Vec<bool> = []
+    let front: Vec<bool> = []
+    for s in speakers {
+        high.push(s.z > 0.0)
+        front.push(s.z == 0.0 && s.y == 0.0)
+    }
+    let levels: Vec<Vec<Vec<u64>>> = []
+    for up in [false, true] {
+        let level: Vec<Vec<u64>> = []
+        let order: Vec<u64> = []
+        for k in 0..count { if high[k] == up { order.push(k) } }
+        order.sort_by { a, b =>
+            let (p, q) = (speakers[a], speakers[b])
+            if p.y < q.y || (p.y == q.y && p.x < q.x) { Ordering.Less } else if p.y == q.y && p.x == q.x { Ordering.Equal } else { Ordering.Greater }
+        }
+        for k in order {
+            let last = level.len()
+            if last > 0 && speakers[level[last - 1][0]].y == speakers[k].y { level[last - 1].push(k) } else { level.push([k]) }
+        }
+        if level.is_empty() { fail Error.BadData }
+        levels.push(level)
+    }
+    let sizes = d.size.constants.size_steps.to_u64()
+    DodoSpread {
+        count, levels, high, front, places: d.along_x.len() / (sizes * count), heights: d.up.len() / (sizes * 2), sizes
+        feeds: Vec.filled(count, 0.0), decorrelated: Vec.filled(count, 0.0)
+    }
+}
+
+/// Split an object of a size above 0: works out the feeds of the loudspeakers, and answers the gain of what stays at the
+/// object's own place.
+pub fn DodoSpread.split(mut s: DodoSpread, d: DodoData, x: f32, y: f32, z: f32, asked: f32) -> f32 {
+    let c = d.size.constants
+    let size = asked.min(1.0)
+    // Small objects move over to the loudspeakers gradually
+    let keep: f32 = 0.0
+    let handed: f32 = 1.0
+    if size < c.threshold {
+        let angle = size * std.f32.PI / (c.threshold + c.threshold)
+        keep = angle.cos() * angle.cos()
+        handed = angle.sin() * angle.sin()
+    }
+    let gains: [f64; 32] = [0.0; 32]
+    s.pan(d, x, y, z, size, mut gains)
+
+    // Larger objects lose some level, and lose it away from the front
+    let front_power: f32 = 0.0
+    let other_power: f32 = 0.0
+    for k in 0..s.count {
+        s.feeds[k] = gains[k].to_f32() * handed
+        if s.front[k] { front_power += s.feeds[k] * s.feeds[k] } else { other_power += s.feeds[k] * s.feeds[k] }
+    }
+    let front_gain: f32 = 1.0
+    let other_gain: f32 = 1.0
+    if front_power + other_power > c.emphasis_floor {
+        let loss = 10.0f32.pow(size * (0.0 - c.emphasis) / 20.0)
+        front_gain = (loss * loss * (front_power + other_power) / (front_power + loss * loss * other_power)).sqrt()
+        other_gain = loss * front_gain
+    }
+    for k in 0..s.count {
+        let gain = s.feeds[k] * (if s.front[k] { front_gain } else { other_gain })
+        let feed = d.size.decorrelation[k]
+        s.decorrelated[k] = 0.0
+        if gain < c.smallest_gain {
+            s.feeds[k] = 0.0
+        } else if feed.output >= 0 {
+            s.feeds[k] = gain * c.feed_gain
+            s.decorrelated[k] = gain * DECORRELATED_GAIN * feed.sign
+        } else {
+            s.feeds[k] = gain
+        }
+    }
+    keep
+}
+
+/// A position or size on the grid of the original's.
+priv fn on_grid(value: f32) -> f64 { std.num.min((value * SPREAD_STEPS.to_f32() + 0.5).to_i64(), SPREAD_STEPS - 1).to_f64() / SPREAD_STEPS.to_f64() }
+
+/// The gains of an object in the loudspeakers alone, with a total power of one.
+pub fn DodoSpread.pan(s: DodoSpread, d: DodoData, x: f32, y: f32, z: f32, size: f32, mut gains: [f64; 32]) {
+    let asked = on_grid(size)
+    let spread = 0.0
+    if asked > 0.0 {
+        // The size that counts grows slower than the size asked for
+        let map = d.size.map.view_of()
+        let k: u64 = 0
+        while k + 2 < map.len() && map[k + 1][0].to_f64() < asked { k += 1 }
+        spread = map[k][1].to_f64() + (asked - map[k][0].to_f64()) / (map[k + 1][0] - map[k][0]).to_f64() * (map[k + 1][1] - map[k][1]).to_f64()
+    }
+    let place = Vec3.of(on_grid(x), on_grid(y), on_grid(z.max(0.0)))
+    if spread < d.size.constants.smallest_size.to_f64() { s.pan_point(d, place, mut gains) } else { s.pan_sized(d, place, spread, mut gains) }
+}
+
+/// The two gains that move a sound from one place to the next with the same power: the first is that of the place left.
+priv fn equal_power(way: f64) -> (f64, f64) { ((way * (std.f64.PI / 2.0)).cos(), (way * (std.f64.PI / 2.0)).sin()) }
+
+/// An object without a size: between the two loudspeakers around it in its row, the two rows around it, and the floor and
+/// the ceiling, each time keeping the power.
+pub fn DodoSpread.pan_point(s: DodoSpread, d: DodoData, p: Vec3, mut gains: [f64; 32]) {
+    let speakers = d.size_speakers.view_of()
+    let steps = SPREAD_STEPS.to_f64()
+    let (floor, ceiling): (f64, f64) = if (p.z * steps).to_i64() >= SPREAD_STEPS - 1 { (0.0, 1.0) } else if p.z > 0.0 { equal_power(p.z) } else { (1.0, 0.0) }
+    for level in 0..2u64 {
+        let rows = s.levels[level].view_of()
+        let last = rows.len() - 1
+        let row_gains: [f64; 32] = [0.0; 32]
+        if p.y <= speakers[rows[0][0]].y {
+            row_gains[0] = 1.0
+        } else if speakers[rows[last][0]].y < p.y {
+            row_gains[last] = 1.0
+        } else {
+            let row: u64 = 0
+            while row + 1 < last && speakers[rows[row + 1][0]].y < p.y { row += 1 }
+            let from = speakers[rows[row][0]].y
+            let to = speakers[rows[row + 1][0]].y
+            let (left, reached) = equal_power((p.y - from) / (to - from))
+            row_gains[row] = left
+            row_gains[row + 1] = reached
+        }
+        for r in 0..rows.len() {
+            let line = rows[r].view_of()
+            let gain = row_gains[r] * (if level == 0 { floor } else { ceiling })
+            let end = line.len() - 1
+            if p.x <= speakers[line[0]].x {
+                gains[line[0]] = gain
+            } else if speakers[line[end]].x <= p.x {
+                gains[line[end]] = gain
+            } else {
+                let k: u64 = 0
+                while k + 1 < end && speakers[line[k + 1]].x < p.x { k += 1 }
+                let from = speakers[line[k]].x
+                let to = speakers[line[k + 1]].x
+                let (left, right) = equal_power((p.x - from) / (to - from))
+                gains[line[k]] = left * gain
+                gains[line[k + 1]] = right * gain
+            }
+        }
+    }
+}
+
+/// An object with a size. Along each axis a table says how the object spreads over the loudspeakers; the product of the
+/// three is the object inside the room. Walls the object reaches hold a share of it by themselves. Both are mixed and
+/// flattened by a root, so that a large object is nearly even over the loudspeakers.
+pub fn DodoSpread.pan_sized(s: DodoSpread, d: DodoData, p: Vec3, size: f64, mut gains: [f64; 32]) {
+    let c = d.size.constants
+    let count = s.count
+    let exponent = if size <= c.steady_up_to.to_f64() { c.steady_exponent.to_f64() } else { c.exponent_at_zero.to_f64() - c.exponent_slope.to_f64() * size }
+    let across: [f64; 32] = [0.0; 32]
+    let along: [f64; 32] = [0.0; 32]
+    let up: [f64; 32] = [0.0; 32]
+    s.axis(c, d.along_x, count, p.x, s.places - 1, size, mut across)
+    s.axis(c, d.along_y, count, p.y, s.places - 1, size, mut along)
+    s.axis(c, d.up, 2, p.z, s.heights - 1, size, mut up)
+
+    // On the walls at the left and right, at the front and back, and on the ceiling
+    let left = DodoSizeConstants.wall(c, 0.0 - p.x, size)
+    let right = DodoSizeConstants.wall(c, 1.0 - p.x, size)
+    let ahead = DodoSizeConstants.wall(c, 0.0 - p.y, size)
+    let behind = DodoSizeConstants.wall(c, 1.0 - p.y, size)
+    let above = DodoSizeConstants.wall(c, 1.0 - p.z, size) * c.ceiling_gain.to_f64()
+    let on_walls: [f64; 32] = [0.0; 32]
+    let inside: [f64; 32] = [0.0; 32]
+    let wall_power = 0.0
+    let inside_power = 0.0
+    for k in 0..count {
+        let height = if s.high[k] { up[1] } else { up[0] }
+        let sides = DodoSizeConstants.power(c, left * d.walls[k].to_f64(), exponent) + DodoSizeConstants.power(c, right * d.walls[count + k].to_f64(), exponent)
+        let ends = DodoSizeConstants.power(c, ahead * d.walls[2 * count + k].to_f64(), exponent) + DodoSizeConstants.power(c, behind * d.walls[3 * count + k].to_f64(), exponent)
+        let top = DodoSizeConstants.power(c, above * d.walls[4 * count + k].to_f64(), exponent)
+        on_walls[k] = top * across[k] * along[k] + sides * along[k] * height + ends * across[k] * height
+        inside[k] = across[k] * along[k] * height
+        wall_power += on_walls[k] * on_walls[k]
+        inside_power += inside[k] * inside[k]
+    }
+    let least = c.smallest_norm.to_f64()
+    let wall_norm = 1.0 / wall_power.sqrt().max(least)
+    let inside_norm = 1.0 / inside_power.sqrt().max(least)
+
+    // Close to a wall, or reaching one, the inside counts for less
+    let reach = c.reach.to_f64()
+    let factor = c.inside_factor.to_f64()
+    let nearest = p.x.min(1.0 - p.x).min(p.y.min(1.0 - p.y)).min(1.0 - p.z)
+    let share = 1.0
+    if size >= nearest * reach || nearest * reach <= c.inside_under.to_f64() { share = nearest * reach / size * (nearest * factor) * (nearest * factor) }
+    let total = 0.0
+    for k in 0..count {
+        let mixed = (on_walls[k] * wall_norm + share * inside[k] * inside_norm) * c.scale.to_f64()
+        gains[k] = DodoSizeConstants.power(c, mixed, 1.0 / exponent)
+        total += gains[k] * gains[k]
+    }
+    let norm = 1.0 / total.sqrt().max(least)
+    for k in 0..count { gains[k] = gains[k] * norm }
+}
+
+/// One row of an axis table for a position and a size between those the table has: the four rows around are weighted by the
+/// smaller of their weights along the two, and the weights made to add up to one.
+pub fn DodoSpread.axis(s: DodoSpread, c: DodoSizeConstants, table: [f32], columns: u64, at: f64, intervals: u64, size: f64, mut result: [f64; 32]) {
+    // In single precision, as the remainders just under the last position show in the result
+    let place = at.to_f32()
+    let wide = size.to_f32()
+    let largest = c.largest_size.to_f64()
+    let last = (s.sizes - 1).to_f32()
+    let (place0, place1, place_mix) = table_cell(place, intervals, 1.0 / intervals.to_f32(), (place * intervals.to_f32()).to_u64())
+    let (size0, size1, size_mix) = table_cell(wide, s.sizes - 1, (largest / (s.sizes - 1).to_f64()).to_f32(), (2.0 * (wide * (1.0 / (largest + largest)).to_f32()) * last).to_u64())
+    let w00 = (1.0 - place_mix).min(1.0 - size_mix)
+    let w10 = place_mix.min(1.0 - size_mix)
+    let w01 = (1.0 - place_mix).min(size_mix)
+    let w11 = place_mix.min(size_mix)
+    let total = w00.to_f64() + w10.to_f64() + w01.to_f64() + w11.to_f64()
+    let r00 = (place0 * s.sizes + size0) * columns
+    let r10 = (place1 * s.sizes + size0) * columns
+    let r01 = (place0 * s.sizes + size1) * columns
+    let r11 = (place1 * s.sizes + size1) * columns
+    for k in 0..columns {
+        result[k] = w00.to_f64() / total * table[r00 + k].to_f64() + w10.to_f64() / total * table[r10 + k].to_f64() + w01.to_f64() / total * table[r01 + k].to_f64() + w11.to_f64() / total * table[r11 + k].to_f64()
+    }
+}
+
+/// The entries of a table around a value, and how far it is from the first to the second.
+priv fn table_cell(value: f32, intervals: u64, step: f32, index: u64) -> (u64, u64, f32) {
+    if index >= intervals { return (intervals, intervals, 0.0) }
+    (index, index + 1, ((value - step * index.to_f32()) / step).max(0.0))
+}
+
+/// How much of an object of a size is on a wall at a distance: all of it at the wall, none from four sizes away.
+pub fn DodoSizeConstants.wall(c: DodoSizeConstants, distance: f64, size: f64) -> f64 {
+    let far = distance * c.reach.to_f64()
+    if far.abs() > size { return 0.0 }
+    let ratio = far / size * (far / size)
+    DodoSizeConstants.exp2(c, ratio * ratio * c.steepness.to_f64())
+}
+
+/// Powers are taken through rough approximations of the logarithm and the exponential, which the result follows.
+pub fn DodoSizeConstants.power(c: DodoSizeConstants, value: f64, exponent: f64) -> f64 {
+    // The smallest number a single-precision float holds in full
+    if value < 1.1754944e-38 { return 0.0 }
+    let bits = std.f64.to_bits(value)
+    let whole = ((bits >> 52) & 0x7ff).to_i64() - 1022
+    let mantissa = std.f64.from_bits((bits & 0x800f_ffff_ffff_ffff) | (1022u64 << 52))
+    DodoSizeConstants.exp2(c, exponent * (mantissa * c.log_a.to_f64() + c.log_b.to_f64() + c.log_c.to_f64() * mantissa * mantissa + whole.to_f64()))
+}
+
+pub fn DodoSizeConstants.exp2(c: DodoSizeConstants, value: f64) -> f64 {
+    let whole = value.floor()
+    if whole < -1022.0 { return 0.0 }
+    let rest = value - whole
+    (1.0 + rest * (c.exp_a.to_f64() + rest * (c.exp_b.to_f64() + rest * c.exp_c.to_f64()))) * std.f64.from_bits((whole.to_i64() + 1023).to_u64() << 52)
+}

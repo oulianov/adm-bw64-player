@@ -1,0 +1,713 @@
+// Port of the C# player's DodoRenderer.cs, with the live edits of source positions.
+namespace ear
+
+/// Seconds a metre takes, as the renderer has it.
+priv const SECONDS_PER_METRE: f64 = 0.0029129044
+/// What is left of a sound whose direction is lost because it is at the head.
+priv const EVEN_GAIN: f64 = 0.707
+/// Complex gains of both ears in every band, see DODO_WIDTH.
+priv const DODO_GAINS: u64 = 320
+
+/// An object or bed channel, or a decorrelated version of one. Gains are kept for the end of the previous block and of the
+/// current one, to move between them.
+priv struct DodoSource {
+    item: u64
+    channel: u64
+    mode: u64
+    cursor: Cursor = Cursor {}
+    /// Where a bed channel is rendered from, and whether it is the LFE
+    place: Vec3 = FRONT
+    lfe: bool = false
+    analysis: FilterbankAnalysis
+    gains: Vec<f32>
+    previous_gains: Vec<f32>
+    send: f32 = 0.0
+    previous_send: f32 = 0.0
+    audible: bool = false
+    previous_audible: bool = false
+    /// The decorrelated versions of an object that has a size at some time: none or one
+    decorrelated: Vec<DodoDecorrelated> = []
+}
+
+/// The decorrelated versions of an object with a size, each rendered from the loudspeakers it is added to.
+priv struct DodoDecorrelated {
+    decorrelator: DodoDecorrelator
+    analysis: Vec<FilterbankAnalysis>
+    /// Per version, as the gains of a source
+    gains: Vec<f32>
+    previous_gains: Vec<f32>
+    sends: [f32; 4] = [0.0; 4]
+    previous_sends: [f32; 4] = [0.0; 4]
+    sized: bool = false
+    audible: bool = false
+    previous_audible: bool = false
+}
+
+/// The loudspeakers that objects with a size are handed to, as they sound in one mode for the head as it is turned.
+priv struct DodoSurround {
+    /// Per loudspeaker, as the gains of a source
+    gains: Vec<f32>
+    sends: Vec<f32>
+    /// Without a room, the two ears get the same gain in every band
+    left: Vec<f32>
+    right: Vec<f32>
+    /// The head these are for
+    listener: Option<Rotation> = .None
+}
+
+/// The reverb all sounds share: their sends, summed to one signal, go through all-pass filters into four delay lines that
+/// feed each other.
+priv struct DodoReverberation {
+    input: Vec<f32>
+    allpass: Vec<Vec<f32>>
+    allpass_at: Vec<u64>
+    /// Each line keeps its last slots
+    lines: Vec<f32>
+    length: u64
+    at: u64 = 0
+    /// Slots it still rings for after its last input, and how many of them are left
+    tail: u64
+    left: u64 = 0
+}
+
+/// An approximation of Dodo's headphone virtualizer for Atmos: every channel is split into frequency bands, given one gain
+/// per band and ear from its direction (and a phase turn for the ear that is farther away), and sent to a small reverb by
+/// its distance. An object with a size is partly or wholly handed to loudspeakers around the room, which are rendered the
+/// same way. Output channel 0 is the left ear, 1 the right ear.
+pub struct DodoRenderer {
+    priv data: DodoData
+    priv block: u64
+    priv sample_rate: f64
+    /// The delay of the filterbank and of the limiter's look-ahead, which every sound goes through.
+    pub latency: u64
+    priv bank: Filterbank
+    priv sources: Vec<DodoSource> = []
+    priv spread: DodoSpread
+    /// Per mode
+    priv surrounds: Vec<DodoSurround>
+    priv reverberation: DodoReverberation
+    priv synthesis: Vec<FilterbankSynthesis>
+    priv limiter: DodoLimiter
+    /// One slot of a channel's samples, kept within full scale as the original does to its inputs
+    priv clamped: Vec<f32>
+    /// One slot of the decorrelated versions of an object
+    priv versions: Vec<f32>
+    priv slot: Vec<f32>
+    priv mix: Vec<f32>
+    priv listener: Rotation = NO_ROTATION
+    priv fresh: bool = true
+}
+
+/// Prepare to render items of a file, which `process` is given again for every block. HOA items are left out, as Atmos has
+/// none. The modes are those of the file's channels. Fails for a sample rate that is not that of the tuning.
+pub fn DodoRenderer.new(move data: DodoData, items: Vec<Item>, modes: Vec<u64>, block: u64, sample_rate: u64) -> DodoRenderer fails { Error } {
+    if sample_rate != data.sample_rate { fail Error.SampleRate }
+    assert block % DODO_HOP == 0
+    let spread = DodoSpread.new(data)?
+    let count = spread.count
+    let surrounds: Vec<DodoSurround> = []
+    for _ in data.rooms { surrounds.push(DodoSurround { gains: Vec.filled(count * DODO_GAINS, 0.0), sends: Vec.filled(count, 0.0), left: Vec.filled(count, 0.0), right: Vec.filled(count, 0.0) }) }
+    let r = DodoRenderer {
+        block, sample_rate: sample_rate.to_f64(), latency: FILTERBANK_LATENCY + DODO_LIMITER_DELAY
+        bank: Filterbank.new(data.filterbank), spread, surrounds, reverberation: DodoReverberation.new(data)
+        synthesis: [FilterbankSynthesis.new(), FilterbankSynthesis.new()], limiter: DodoLimiter.new()
+        clamped: Vec.filled(DODO_HOP, 0.0), versions: Vec.filled(DODO_VERSIONS * DODO_HOP, 0.0), slot: Vec.filled(2 * DODO_WIDTH, 0.0), mix: Vec.filled(DODO_GAINS, 0.0), data
+    }
+    for i in 0..items.len() {
+        let channel = match items[i] {
+            .Object { channel, .. } | .Bed { channel, .. } => channel,
+            .Hoa { .. } => continue,
+        }
+        let source = DodoSource {
+            item: i, channel, mode: if channel < modes.len() { modes[channel] } else { DODO_MID }, analysis: FilterbankAnalysis.new()
+            gains: Vec.filled(DODO_GAINS, 0.0), previous_gains: Vec.filled(DODO_GAINS, 0.0)
+        }
+        source.prepare(r.data, items[i])
+        r.sources.push(source)
+    }
+    r
+}
+
+/// What does not change while the item does not.
+pub fn DodoSource.prepare(mut s: DodoSource, d: DodoData, item: Item) {
+    match item {
+        .Object { blocks, .. } => {
+            s.cursor = Cursor.new(blocks)
+            if s.decorrelated.is_empty() && blocks.view_of().any({ b => b.metadata.width > 0.0 || b.metadata.height > 0.0 || b.metadata.depth > 0.0 }) {
+                s.decorrelated.push(DodoDecorrelated.new(d.decorrelator))
+            }
+        },
+        .Bed { metadata, .. } => {
+            s.lfe = is_headphone_lfe(metadata)
+            // A bed channel is rendered from where the renderer has its loudspeaker, whatever the file says: the one its label
+            // names, or else the closest one
+            let p = metadata.position.as_object()
+            let position = if p.cartesian { p.cube } else { p.polar.to_cube() }
+            for label in metadata.labels {
+                if dodo_loudspeaker(short_label(label)) is .Some(named) {
+                    position = named
+                    break
+                }
+            }
+            let least = std.f64.INFINITY
+            for bed in d.bed_positions {
+                let way = bed.sub(position)
+                if way.dot(way) < least {
+                    least = way.dot(way)
+                    s.place = bed
+                }
+            }
+        },
+        .Hoa { .. } => {},
+    }
+}
+
+/// Where the renderer's room has a loudspeaker of a bed. Their polar positions would not find them: the ADM's conversion to
+/// Cartesian puts M+090 at y = -0.52, nearer the rear loudspeakers than the side ones. M+110, the surround of a 5.1 bed, is
+/// the side loudspeaker too.
+priv fn dodo_loudspeaker(name: str) -> Option<Vec3> {
+    match name {
+        "M+030" => .Some(Vec3.of(-1.0, 1.0, 0.0)),
+        "M-030" => .Some(Vec3.of(1.0, 1.0, 0.0)),
+        "M+000" => .Some(Vec3.of(0.0, 1.0, 0.0)),
+        "M+090" | "M+110" => .Some(Vec3.of(-1.0, 0.0, 0.0)),
+        "M-090" | "M-110" => .Some(Vec3.of(1.0, 0.0, 0.0)),
+        "M+135" => .Some(Vec3.of(-1.0, -1.0, 0.0)),
+        "M-135" => .Some(Vec3.of(1.0, -1.0, 0.0)),
+        "U+090" => .Some(Vec3.of(-1.0, 0.0, 1.0)),
+        "U-090" => .Some(Vec3.of(1.0, 0.0, 1.0)),
+        _ => .None,
+    }
+}
+
+pub fn DodoDecorrelated.new(tuning: DodoDecorrelation) -> DodoDecorrelated {
+    let analysis: Vec<FilterbankAnalysis> = []
+    for _ in 0..DODO_VERSIONS { analysis.push(FilterbankAnalysis.new()) }
+    DodoDecorrelated {
+        decorrelator: DodoDecorrelator.new(tuning), analysis
+        gains: Vec.filled(DODO_VERSIONS * DODO_GAINS, 0.0), previous_gains: Vec.filled(DODO_VERSIONS * DODO_GAINS, 0.0)
+    }
+}
+
+/// Take a change to an item's metadata into account. The sound moves to where it now is over the next block.
+pub fn DodoRenderer.changed(mut r: DodoRenderer, items: Vec<Item>, item: u64) {
+    for s in mut r.sources { if s.item == item { s.prepare(r.data, items[item]) } }
+}
+
+/// Render one block of the file's channels, those that are not active being silent (muted). The block starts at sample
+/// `start` of the file, which selects the metadata that applies. The head's orientation is that of the end of the block,
+/// and the sound moves there smoothly from that of the block before.
+pub fn DodoRenderer.process(mut r: DodoRenderer, items: Vec<Item>, input: Channels, start: u64, head: Rotation, mut output: Channels) {
+    r.listener = head.normalized()
+    if r.fresh {
+        // Nothing came before this block: its gains start where they are at its first sample
+        r.control(items, start.to_f64() / r.sample_rate)
+        r.advance()
+        r.fresh = false
+    }
+    // Each block moves to the gains that apply at its end
+    r.control(items, (start + r.block).to_f64() / r.sample_rate)
+
+    let block = r.block
+    let slots = block / DODO_HOP
+    let bands = r.data.reverb.bands
+    for slot in 0..slots {
+        let from = slot * DODO_HOP
+        let ramp = (slot + 1).to_f32() / slots.to_f32()
+        std.slice.fill(mut r.mix, 0.0)
+        std.slice.fill(mut r.reverberation.input, 0.0)
+        let fed = false
+        for s in mut r.sources {
+            // A silent slot of a channel is worth as much as a channel that does not play
+            let sound = false
+            if s.channel < input.count() && input.active[s.channel] {
+                let samples = input.of(s.channel)[from..from + DODO_HOP]
+                sound = has_sound(samples)
+                if sound { for i in 0..DODO_HOP { r.clamped[i] = samples[i].clamp(-1.0, 1.0) } }
+            }
+            for d in mut s.decorrelated {
+                // The decorrelator keeps running through silence, which ends it
+                let sized = d.sized
+                let ran = DodoDecorrelator.process(mut d.decorrelator, r.data, r.clamped, sound, sized, mut r.versions)
+                for v in 0..DODO_VERSIONS {
+                    if !ran && FilterbankAnalysis.is_empty(d.analysis[v]) { continue }
+                    FilterbankAnalysis.process(mut d.analysis[v], mut r.bank, r.versions.view_of()[v * DODO_HOP..(v + 1) * DODO_HOP], ran, mut r.slot)
+                    if d.audible || d.previous_audible {
+                        let (first, last) = (v * DODO_GAINS, (v + 1) * DODO_GAINS)
+                        fed = add_slot(r.slot, d.previous_gains.view_of()[first..last], d.gains.view_of()[first..last], d.previous_sends[v], d.sends[v], ramp, bands, mut r.mix, mut r.reverberation.input) || fed
+                    }
+                }
+            }
+            if !sound && FilterbankAnalysis.is_empty(s.analysis) { continue }
+            FilterbankAnalysis.process(mut s.analysis, mut r.bank, r.clamped, sound, mut r.slot)
+            if s.audible || s.previous_audible { fed = add_slot(r.slot, s.previous_gains, s.gains, s.previous_send, s.send, ramp, bands, mut r.mix, mut r.reverberation.input) || fed }
+        }
+        if fed { r.reverberation.left = r.reverberation.tail }
+        if r.reverberation.left > 0 {
+            r.reverberation.process(r.data, mut r.mix)
+            r.reverberation.left -= 1
+        }
+        for ear in 0..2u64 {
+            FilterbankSynthesis.process(mut r.synthesis[ear], mut r.bank, r.mix.view_of()[ear * 2 * DODO_WIDTH..(ear + 1) * 2 * DODO_WIDTH], mut output.samples[ear * block + from..ear * block + from + DODO_HOP])
+        }
+    }
+    DodoLimiter.process(mut r.limiter, r.data.limiter, mut output.samples[0..2 * block])
+    output.active[0] = true
+    output.active[1] = true
+    r.advance()
+}
+
+/// Add a slot to the ears and the reverb with gains part of the way through the block. Answers whether the reverb was fed.
+priv fn add_slot(slot: [f32], from: [f32], to: [f32], from_send: f32, to_send: f32, part: f32, reverb_bands: u64, mut mix: [f32], mut reverb: [f32]) -> bool {
+    let ramp = std.simd.f32x4.splat(part)
+    for ear in 0..2u64 {
+        let i = ear * 2 * DODO_WIDTH
+        let band: u64 = 0
+        while band < DODO_WIDTH {
+            let from_re = std.simd.f32x4.load_slice(from, i)
+            let from_im = std.simd.f32x4.load_slice(from, i + DODO_WIDTH)
+            let re = from_re + (std.simd.f32x4.load_slice(to, i) - from_re) * ramp
+            let im = from_im + (std.simd.f32x4.load_slice(to, i + DODO_WIDTH) - from_im) * ramp
+            let slot_re = std.simd.f32x4.load_slice(slot, band)
+            let slot_im = std.simd.f32x4.load_slice(slot, band + DODO_WIDTH)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(mix, i) + (slot_re * re - slot_im * im), mut mix, i)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(mix, i + DODO_WIDTH) + (slot_re * im + slot_im * re), mut mix, i + DODO_WIDTH)
+            i += 4
+            band += 4
+        }
+    }
+    let send = from_send + (to_send - from_send) * part
+    if send == 0.0 { return false }
+    for i in 0..reverb_bands {
+        reverb[i] += slot[i] * send
+        reverb[DODO_WIDTH + i] += slot[DODO_WIDTH + i] * send
+    }
+    true
+}
+
+/// Forget everything played, as needed before rendering from another position.
+pub fn DodoRenderer.reset(mut r: DodoRenderer) {
+    r.fresh = true
+    r.limiter = DodoLimiter.new()
+    for s in mut r.sources {
+        FilterbankAnalysis.reset(mut s.analysis)
+        for d in mut s.decorrelated {
+            DodoDecorrelator.reset(mut d.decorrelator)
+            for analysis in mut d.analysis { FilterbankAnalysis.reset(mut analysis) }
+        }
+    }
+    for s in mut r.synthesis { std.slice.fill(mut s.state, 0.0) }
+    for section in mut r.reverberation.allpass { std.slice.fill(mut section, 0.0) }
+    std.slice.fill(mut r.reverberation.lines, 0.0)
+    r.reverberation.left = 0
+}
+
+pub fn DodoReverberation.new(d: DodoData) -> DodoReverberation {
+    let slot = 2 * DODO_WIDTH
+    let allpass: Vec<Vec<f32>> = []
+    let through: u64 = 0
+    for section in d.reverb.allpass {
+        allpass.push(Vec.filled(section.delay * slot, 0.0))
+        through += section.delay
+    }
+    let length = d.reverb.output_delay
+    for delay in d.reverb.line_delays { length = std.num.max(length, delay) }
+    length += 1
+
+    // The slowest decay of a trip around the loop says how long until the tail is 120 dB down
+    let slowest = std.f64.NEG_INFINITY
+    for line in 0..DODO_LINES {
+        for band in 0..d.reverb.bands {
+            let re = d.line_gains[line * slot + band].to_f64()
+            let im = d.line_gains[line * slot + DODO_WIDTH + band].to_f64()
+            slowest = slowest.max((re * re + im * im).sqrt().min(0.9999).log10() / d.reverb.line_delays[line].to_f64())
+        }
+    }
+    let ringing = (-6.0 / slowest).min(60.0 * d.sample_rate.to_f64() / DODO_HOP.to_f64())
+    DodoReverberation {
+        input: Vec.filled(slot, 0.0), allpass_at: Vec.filled(allpass.len(), 0), allpass
+        lines: Vec.filled(DODO_LINES * length * slot, 0.0), length, tail: ringing.to_u64() + length + through
+    }
+}
+
+/// One slot of the reverb: what came in goes through the all-pass filters into the delay lines, and what the lines held a
+/// few slots ago is filtered and added to the ears. Bands above those the reverb works in hold nothing.
+pub fn DodoReverberation.process(mut v: DodoReverberation, d: DodoData, mut mix: [f32]) {
+    let slot = 2 * DODO_WIDTH
+    let i: u64 = 0
+    while i < slot {
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(v.input, i) * std.simd.f32x4.splat(0.70710677), mut v.input, i)
+        i += 4
+    }
+    for section in 0..v.allpass.len() {
+        let coefficient = std.simd.f32x4.splat(d.reverb.allpass[section].coefficient)
+        let at = v.allpass_at[section] * slot
+        i = 0
+        while i < slot {
+            let held = std.simd.f32x4.load_slice(v.allpass[section], at + i)
+            let forward = std.simd.f32x4.load_slice(v.input, i) - coefficient * held
+            std.simd.f32x4.store_slice(held + coefficient * forward, mut v.input, i)
+            std.simd.f32x4.store_slice(forward, mut v.allpass[section], at + i)
+            i += 4
+        }
+        v.allpass_at[section] = (v.allpass_at[section] + 1) % d.reverb.allpass[section].delay
+    }
+
+    // What comes out of the lines feeds them all, and none is read where it is written
+    let size = v.length * slot
+    for line in 0..DODO_LINES {
+        let write = line * size + v.at * slot
+        i = 0
+        while i < DODO_WIDTH {
+            let re = std.simd.f32x4.load_slice(v.input, i)
+            let im = std.simd.f32x4.load_slice(v.input, DODO_WIDTH + i)
+            for from in 0..DODO_LINES {
+                let read = from * size + (v.at + v.length - d.reverb.line_delays[from]) % v.length * slot + i
+                let feedback = std.simd.f32x4.splat(d.feedback[from * DODO_LINES + line])
+                re = re + std.simd.f32x4.load_slice(v.lines, read) * feedback
+                im = im + std.simd.f32x4.load_slice(v.lines, read + DODO_WIDTH) * feedback
+            }
+            let gain_re = std.simd.f32x4.load_slice(d.line_gains, line * slot + i)
+            let gain_im = std.simd.f32x4.load_slice(d.line_gains, line * slot + DODO_WIDTH + i)
+            std.simd.f32x4.store_slice(re * gain_re - im * gain_im, mut v.lines, write + i)
+            std.simd.f32x4.store_slice(re * gain_im + im * gain_re, mut v.lines, write + DODO_WIDTH + i)
+            i += 4
+        }
+    }
+    for line in 0..DODO_LINES {
+        let read = line * size + (v.at + v.length - d.reverb.output_delay) % v.length * slot
+        for ear in 0..2u64 {
+            let gains = (ear * DODO_LINES + line) * slot
+            let to = ear * slot
+            i = 0
+            while i < DODO_WIDTH {
+                let re = std.simd.f32x4.load_slice(v.lines, read + i)
+                let im = std.simd.f32x4.load_slice(v.lines, read + DODO_WIDTH + i)
+                let gain_re = std.simd.f32x4.load_slice(d.to_ears, gains + i)
+                let gain_im = std.simd.f32x4.load_slice(d.to_ears, gains + DODO_WIDTH + i)
+                std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(mix, to + i) + (re * gain_re - im * gain_im), mut mix, to + i)
+                std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(mix, to + DODO_WIDTH + i) + (re * gain_im + im * gain_re), mut mix, to + DODO_WIDTH + i)
+                i += 4
+            }
+        }
+    }
+    v.at = (v.at + 1) % v.length
+}
+
+/// Compute the gains of every source that apply at a time in seconds, for the current head pose.
+pub fn DodoRenderer.control(mut r: DodoRenderer, items: Vec<Item>, time: f64) {
+    let count = r.spread.count
+    for s in mut r.sources {
+        let position = s.place
+        let gain = 1.0
+        let size: f32 = 0.0
+        let lfe = s.lfe
+        if items[s.item] is .Object { blocks, .. } {
+            lfe = false
+            let point = timeline_at(blocks, Cursor.seek(mut s.cursor, blocks, time), time)
+            if point.to is .Some(to) {
+                let (there, there_size) = placed(blocks[to].metadata)
+                position = there
+                gain = blocks[to].metadata.gain
+                size = there_size
+                if point.from is .Some(from) {
+                    let (here, here_size) = placed(blocks[from].metadata)
+                    position = here.scaled(1.0 - point.mix).add(there.scaled(point.mix))
+                    gain = blocks[from].metadata.gain * (1.0 - point.mix) + gain * point.mix
+                    size = (here_size.to_f64() * (1.0 - point.mix) + there_size.to_f64() * point.mix).to_f32()
+                }
+            } else {
+                gain = 0.0
+            }
+        }
+        s.audible = gain != 0.0
+        s.send = 0.0
+        std.slice.fill(mut s.gains, 0.0)
+        for d in mut s.decorrelated {
+            d.sized = size > 0.0
+            d.audible = false
+            std.slice.fill(mut d.gains, 0.0)
+            d.sends = [0.0; 4]
+        }
+        if !s.audible { continue }
+        if lfe {
+            for band in 0..DODO_BANDS {
+                let level = (gain * r.data.lfe[band].to_f64()).to_f32()
+                s.gains[band] = level
+                s.gains[2 * DODO_WIDTH + band] = level
+            }
+            continue
+        }
+        let turned = in_room(position, r.data.rooms[s.mode], r.listener)
+        // An object with a size keeps a part of its sound, and its loudspeakers get the rest
+        let sized = size > 0.0
+        let kept: f32 = 1.0
+        if sized {
+            kept = DodoSpread.split(mut r.spread, r.data, position.x.clamp(-1.0, 1.0).to_f32() * 0.5 + 0.5, position.y.clamp(-1.0, 1.0).to_f32() * -0.5 + 0.5, position.z.clamp(-1.0, 1.0).to_f32(), size)
+            DodoSurround.turn(mut r.surrounds[s.mode], r.data, s.mode, r.listener)
+            for d in mut s.decorrelated { d.feed(r.data, r.spread, r.surrounds[s.mode], s.mode, gain) }
+        }
+        let surround = r.surrounds[s.mode]
+        if s.mode == DODO_OFF {
+            // A plain pan by how far left the sound is
+            let (to_left, to_right) = plain_pan(turned)
+            if sized {
+                to_left = to_left * kept.to_f64()
+                to_right = to_right * kept.to_f64()
+                for k in 0..count {
+                    to_left += (r.spread.feeds[k] * surround.left[k]).to_f64()
+                    to_right += (r.spread.feeds[k] * surround.right[k]).to_f64()
+                }
+            }
+            for band in 0..DODO_BANDS {
+                s.gains[band] = (gain * to_left).to_f32()
+                s.gains[2 * DODO_WIDTH + band] = (gain * to_right).to_f32()
+            }
+            continue
+        }
+        s.send = virtualize(r.data, s.mode, turned, gain, mut s.gains)
+        if sized {
+            s.send *= kept
+            for i in 0..DODO_GAINS { s.gains[i] = s.gains[i] * kept }
+            for k in 0..count {
+                let feed = (r.spread.feeds[k].to_f64() * gain).to_f32()
+                if feed == 0.0 { continue }
+                add_scaled(mut s.gains, surround.gains.view_of()[k * DODO_GAINS..(k + 1) * DODO_GAINS], feed)
+                s.send += feed * surround.sends[k]
+            }
+        }
+    }
+}
+
+/// Where a block of an object is in the Atmos cube, and its size. The renderer knows one size for the three axes: their
+/// mean.
+priv fn placed(m: ObjectMetadata) -> (Vec3, f32) {
+    let c = m.to_cartesian()
+    if !(m.width > 0.0 || m.height > 0.0 || m.depth > 0.0) { return (c.cube, 0.0) }
+    (c.cube, ((c.width + c.height + c.depth) / 3.0).clamp(0.0, 1.0).to_f32())
+}
+
+/// Add gains, scaled, to others.
+priv fn add_scaled(mut to: [f32], gains: [f32], scale: f32) {
+    let by = std.simd.f32x4.splat(scale)
+    let i: u64 = 0
+    while i < to.len() {
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(to, i) + by * std.simd.f32x4.load_slice(gains, i), mut to, i)
+        i += 4
+    }
+}
+
+/// The gains of each decorrelated version of an object: the sum of those of the loudspeakers it is added to.
+pub fn DodoDecorrelated.feed(mut d: DodoDecorrelated, data: DodoData, spread: DodoSpread, surround: DodoSurround, mode: u64, gain: f64) {
+    for k in 0..spread.count {
+        let feed = (spread.decorrelated[k].to_f64() * gain).to_f32()
+        if feed == 0.0 { continue }
+        let version = data.size.decorrelation[k].output.to_u64()
+        let to = version * DODO_GAINS
+        if mode == DODO_OFF {
+            for band in 0..DODO_BANDS {
+                d.gains[to + band] += feed * surround.left[k]
+                d.gains[to + 2 * DODO_WIDTH + band] += feed * surround.right[k]
+            }
+        } else {
+            add_scaled(mut d.gains[to..to + DODO_GAINS], surround.gains.view_of()[k * DODO_GAINS..(k + 1) * DODO_GAINS], feed)
+            d.sends[version] += feed * surround.sends[k]
+        }
+        d.audible = true
+    }
+}
+
+/// Where a position of the Atmos cube is for the listener: scaled to the room of a mode, pulled towards the head until it
+/// is inside when it is not, and turned against the head. X is to the right, Y ahead, Z up.
+priv fn in_room(position: Vec3, room: DodoRoom, listener: Rotation) -> Vec3 {
+    let front = position.y.clamp(-1.0, 1.0) * room.front_scale.to_f64()
+    let left = 0.0 - position.x.clamp(-1.0, 1.0) * room.left_scale.to_f64()
+    let up = position.z.clamp(-1.0, 1.0) * room.up_scale.to_f64()
+    let shrink = to_inside(front, room.front_min, room.front_max).min(to_inside(left, room.left_min, room.left_max)).min(to_inside(up, room.up_min, room.up_max))
+    listener.rotate(Vec3.of(0.0 - left, front, up).scaled(shrink))
+}
+
+/// How much a coordinate has to shrink to be within its bounds.
+priv fn to_inside(value: f64, least: f32, most: f32) -> f64 { if value > most.to_f64() { most.to_f64() / value } else if value < least.to_f64() { least.to_f64() / value } else { 1.0 } }
+
+/// The gains of the left and right ear without a room, by how far left the sound is.
+priv fn plain_pan(turned: Vec3) -> (f64, f64) {
+    let angle = ((0.0 - turned.x).clamp(-1.0, 1.0) * 0.5 + 0.5) * (std.f64.PI / 2.0)
+    (angle.sin(), angle.cos())
+}
+
+/// Work the loudspeakers for objects with a size out for the head as it is now turned.
+pub fn DodoSurround.turn(mut s: DodoSurround, d: DodoData, mode: u64, listener: Rotation) {
+    if s.listener == .Some(listener) { return }
+    for k in 0..d.size_speakers.len() {
+        let place = d.size_speakers[k]
+        let turned = in_room(Vec3.of(place.x * 2.0 - 1.0, 1.0 - place.y * 2.0, place.z), d.rooms[mode], listener)
+        if mode == DODO_OFF {
+            let (left, right) = plain_pan(turned)
+            s.left[k] = left.to_f32()
+            s.right[k] = right.to_f32()
+        } else {
+            s.sends[k] = virtualize(d, mode, turned, 1.0, mut s.gains[k * DODO_GAINS..(k + 1) * DODO_GAINS])
+        }
+    }
+    s.listener = .Some(listener)
+}
+
+/// The gains of a source in the virtual room: per ear and band a weighted sum of the head filters by the source's direction,
+/// a level by how far each ear is, a phase turn for the ear that is farther away, and a reverb send by the distance, which
+/// is the answer.
+priv fn virtualize(d: DodoData, mode: u64, place: Vec3, gain: f64, mut gains: [f32]) -> f32 {
+    let room = d.rooms[mode]
+    let head = d.head
+    let distance = place.norm()
+    // Ahead, to the left and up
+    let way = if distance > 1e-6 { Vec3.of(place.y / distance, 0.0 - place.x / distance, place.z / distance) } else { Vec3.of(1.0, 0.0, 0.0) }
+    // Closer than the minimum distance, the direction fades out and an even sound is left
+    let closest = room.min_distance.to_f64()
+    let directional = (distance / closest).min(1.0)
+    let away = distance.max(closest)
+
+    let metres = if mode == DODO_NEAR && head.near_is_dry { 0.0 } else { room.distance_scale.to_f64() * distance * head.distance_factor.to_f64() }
+    let level = gain * (1.0 / (head.loudness_correction.to_f64() * metres * metres + 1.0)).sqrt()
+
+    // The ear that is farther from the source gets less of it
+    let (path_left, path_right) = DodoHead.paths(head, way, away, room, head.radius_gain.to_f64(), head.radius_gain_around.to_f64())
+    let norm = 1.0 / (path_left * path_left + path_right * path_right).sqrt()
+    let to_left = directional * path_right * norm * level
+    let to_right = directional * path_left * norm * level
+    let even = (1.0 - directional) * EVEN_GAIN * level
+    let basis = direction_functions(way)
+    std.slice.fill(mut gains, 0.0)
+    for k in 0..DODO_DIRECTIONS {
+        let from = k * DODO_GAINS
+        let weight_left = if k == 0 { even + to_left } else { basis[k] * to_left }
+        let weight_right = if k == 0 { even + to_right } else { basis[k] * to_right }
+        add_scaled(mut gains[0..2 * DODO_WIDTH], d.head_gains.view_of()[from..from + 2 * DODO_WIDTH], weight_left.to_f32())
+        add_scaled(mut gains[2 * DODO_WIDTH..DODO_GAINS], d.head_gains.view_of()[from + 2 * DODO_WIDTH..from + DODO_GAINS], weight_right.to_f32())
+    }
+
+    // The delay between the ears, as a phase that grows with the band's frequency, on the ear the sound reaches last
+    let (way_left, way_right) = DodoHead.paths(head, way, away, room, head.radius_delay.to_f64(), head.radius_delay_around.to_f64())
+    let delay = d.sample_rate.to_f64() / (1.0 / SECONDS_PER_METRE) * directional * (way_left - way_right).abs() * room.distance_scale.to_f64()
+    let late = if way_right <= way_left { 0u64 } else { 2 * DODO_WIDTH }
+    let (turn_re, turn_im, step_re, step_im) = (1.0f64, 0.0f64, 1.0f64, 0.0f64)
+    let step: u64 = 0
+    for band in 0..head.phase_codes.len() {
+        let code = head.phase_codes[band]
+        if code == 1 {
+            let angle = delay * head.phase_steps[step].to_f64()
+            step_re = angle.cos()
+            step_im = angle.sin()
+            step += 1
+        }
+        if code != 2 {
+            let re = turn_re * step_re - turn_im * step_im
+            turn_im = turn_im * step_re + turn_re * step_im
+            turn_re = re
+        }
+        let re = gains[late + band].to_f64()
+        let im = gains[late + DODO_WIDTH + band].to_f64()
+        gains[late + band] = (re * turn_re - im * turn_im).to_f32()
+        gains[late + DODO_WIDTH + band] = (im * turn_re + re * turn_im).to_f32()
+    }
+    (metres * level).to_f32()
+}
+
+/// How far a source is from each ear, in units of the room: to a point on each side of the head, plus what going around the
+/// head adds. The way to the source is ahead, to the left and up.
+pub fn DodoHead.paths(h: DodoHead, way: Vec3, distance: f64, room: DodoRoom, radius: f64, radius_around: f64) -> (f64, f64) {
+    let (from_left, from_right) = (1.0f64, 1.0f64)
+    let (seen_left, seen_right) = (way, way)
+    let inverse = room.inverse_distance_scale.to_f64()
+    if radius != 0.0 {
+        let offset = radius * inverse / distance
+        let across = way.x * way.x + way.z * way.z
+        from_left = (across + (way.y - offset) * (way.y - offset)).sqrt()
+        from_right = (across + (way.y + offset) * (way.y + offset)).sqrt()
+        seen_left = Vec3.of(way.x / from_left, (way.y - offset) / from_left, way.z / from_left)
+        seen_right = Vec3.of(way.x / from_right, (way.y + offset) / from_right, way.z / from_right)
+    }
+    if radius_around == 0.0 { return (from_left * distance, from_right * distance) }
+    let basis_left = direction_functions(seen_left)
+    let basis_right = direction_functions(seen_right)
+    let around_left = 0.0
+    let around_right = 0.0
+    for k in 0..DODO_DIRECTIONS {
+        around_left += basis_left[k] * h.around_left[k].to_f64()
+        around_right += basis_right[k] * h.around_right[k].to_f64()
+    }
+    let around = 2.0 * radius_around * inverse
+    (from_left * distance + around_left.max(0.0) * around, from_right * distance + around_right.max(0.0) * around)
+}
+
+/// The 36 functions of a direction (a unit vector: ahead, left, up) the head filters are weighted by: the products of its
+/// coordinates up to the fifth degree that do not repeat each other on the sphere, each less its mean over the sphere.
+priv fn direction_functions(way: Vec3) -> [f64; 36] {
+    let (x, y, z) = (way.x, way.y, way.z)
+    let xx = x * x
+    let yy = y * y
+    let xy = x * y
+    let xz = x * z
+    let yz = y * z
+    let x4 = xx * xx
+    let y4 = yy * yy
+    let xxyy = xx * yy
+    let (third, fifth, three_fifths) = (1.0f64 / 3.0, 1.0f64 / 5.0, 3.0f64 / 5.0)
+    let (three_sevenths, small, smaller) = (3.0f64 / 7.0, 3.0f64 / 35.0, 1.0f64 / 35.0)
+    [
+        1.0
+        x
+        y
+        z
+        xx - third
+        xy
+        xz
+        yy - third
+        yz
+        (xx - three_fifths) * x,
+        (xx - fifth) * y,
+        (xx - fifth) * z,
+        (yy - fifth) * x,
+        yz * x,
+        (yy - three_fifths) * y,
+        (yy - fifth) * z,
+        x4 - fifth,
+        xx * xy
+        xx * xz
+        xxyy - 1.0 / 15.0
+        xx * yz
+        xy * yy
+        yy * xz
+        y4 - fifth
+        yy * yz,
+        (x4 - three_sevenths) * x,
+        (x4 - small) * y,
+        (x4 - small) * z,
+        (xxyy - small) * x,
+        xy * xx * z,
+        (xxyy - small) * y,
+        (xxyy - smaller) * z,
+        (y4 - small) * x,
+        xy * yy * z,
+        (y4 - three_sevenths) * y,
+        (y4 - small) * z,
+    ]
+}
+
+/// Make the gains just computed those of the previous block.
+pub fn DodoRenderer.advance(mut r: DodoRenderer) {
+    for s in mut r.sources { s.advance() }
+}
+
+pub fn DodoSource.advance(mut s: DodoSource) {
+    std.mem.swap(mut s.gains, mut s.previous_gains)
+    s.previous_send = s.send
+    s.previous_audible = s.audible
+    for d in mut s.decorrelated { d.advance() }
+}
+
+pub fn DodoDecorrelated.advance(mut d: DodoDecorrelated) {
+    std.mem.swap(mut d.gains, mut d.previous_gains)
+    d.previous_sends = d.sends
+    d.previous_audible = d.audible
+}

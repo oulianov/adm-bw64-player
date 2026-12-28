@@ -1,0 +1,15 @@
+/// The rendering engine of the player: reads ADM BW64 files and renders them to headphones or loudspeakers.
+Package {
+    name: "engine"
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "media.core" }
+        Dep { name: "media.io" }
+        Dep { name: "media.spatial" }
+        Dep { name: "media.container" }
+        Dep { name: "media.resample" }
+        Dep { name: "media.audio" }
+    ]
+}

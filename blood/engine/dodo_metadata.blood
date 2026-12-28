@@ -1,0 +1,86 @@
+// Port of the C# player's DodoMetadata.cs: how each channel of an Atmos master asks to be rendered to headphones.
+namespace ear
+
+// The render modes of a channel, with the numbering of the "dbmd" chunk, which the rooms of the tuning are in too. Off is
+// a plain left-right pan without a virtual room.
+priv const DODO_OFF: u64 = 0
+priv const DODO_NEAR: u64 = 1
+priv const DODO_FAR: u64 = 2
+priv const DODO_MID: u64 = 3
+
+// Segment of the dbmd chunk with one byte per bed channel and object, after a header and the trim settings
+priv const DBMD_SUPPLEMENT: u64 = 10
+priv const DBMD_COUNT: u64 = 4
+priv const DBMD_MODES: u64 = 267
+
+/// One mode per channel of the file. A channel takes it from a binauralRenderMode element of its ADM channel format, or
+/// else from the dbmd chunk when the file has one, and the rest get the default, Mid.
+priv fn dodo_modes(file: AudioFile, scene: Scene) -> Vec<u64> {
+    let modes: Vec<u64> = Vec.filled(file.channels, DODO_MID)
+    if file.chunk("dbmd") is .Some(chunk) { read_dbmd(chunk, mut modes) }
+    if std.text.from_utf8_lossy(scene.adm.xml.text).lower().contains("binauralrendermode") { read_adm_modes(scene.adm, mut modes) }
+    modes
+}
+
+/// The modes of the dbmd chunk: its segments are an ID, a 16-bit length, the content and a checksum.
+priv fn read_dbmd(chunk: [u8], mut modes: Vec<u64>) {
+    let at: u64 = 4 // After the version
+    while at + 3 <= chunk.len() && chunk[at] != 0 {
+        let length = std.bytes.load_u16_le(chunk, at + 1).to_u64()
+        let segment = chunk[at + 3..std.num.min(at + 3 + length, chunk.len())]
+        if chunk[at].to_u64() == DBMD_SUPPLEMENT && segment.len() > DBMD_COUNT {
+            for i in 0..std.num.min(segment[DBMD_COUNT].to_u64(), modes.len()) {
+                if DBMD_MODES + i >= segment.len() { break }
+                // A value above these leaves the choice to the renderer
+                let mode = (segment[DBMD_MODES + i] & 7).to_u64()
+                if mode <= DODO_MID { modes[i] = mode }
+            }
+        }
+        at += 3 + length + 1
+    }
+}
+
+/// The modes written in the ADM document, for the channels whose audioChannelFormat has a binauralRenderMode.
+priv fn read_adm_modes(adm: Adm, mut modes: Vec<u64>) {
+    for track in adm.tracks {
+        let (.Some(number), .Some(channel)) = (track.number, track.channel) else { continue }
+        let node = adm.channels[channel].header.node
+        if number == 0 || number > modes.len() || node == NO_NODE { continue }
+        if mode_inside(adm.xml, node) is .Some(mode) { modes[number - 1] = mode }
+    }
+}
+
+/// The mode the first binauralRenderMode element inside another one holds.
+priv fn mode_inside(t: XmlTree, node: u32) -> Option<u64> {
+    let child = t.child(node)
+    while child != NO_NODE {
+        if t.name(child).eq_ignore_ascii_case("binauralRenderMode") {
+            return match t.value(child).lower() {
+                "off" | "bypass" | "0" => .Some(DODO_OFF),
+                "near" | "1" => .Some(DODO_NEAR),
+                "far" | "2" => .Some(DODO_FAR),
+                "mid" | "middle" | "3" => .Some(DODO_MID),
+                _ => .None,
+            }
+        }
+        if mode_inside(t, child) is .Some(mode) { return .Some(mode) }
+        child = t.next(child)
+    }
+    .None
+}
+
+/// The last part of a speaker label, which may be a URN, in capitals.
+priv fn short_label(label: str) -> str {
+    let parts = label.split(":")
+    parts[parts.len() - 1].upper()
+}
+
+/// Whether a bed channel is the LFE: by its low-pass filter or by its label.
+priv fn is_headphone_lfe(m: SpeakerMetadata) -> bool {
+    if m.low_pass is .Some(f) && f <= 200.0 && m.high_pass is .None { return true }
+    for label in m.labels {
+        let name = short_label(label)
+        if name.starts_with("LFE") || name.ends_with("_LFE") { return true }
+    }
+    false
+}

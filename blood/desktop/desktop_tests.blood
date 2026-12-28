@@ -1,0 +1,165 @@
+namespace desktop
+
+/// A device that plays at once what it is given, and closes the player after `most` samples of each channel.
+layer Eager(orders: std.sync.Channel<Order>, heard: std.sync.Shared<std.sync.Mutex<Vec<f32>>>, channels: u64, most: u64): Speaker {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn open(_rate: u32, wanted: u32, _mask: u32) -> u32 { if wanted.to_u64() <= channels { wanted } else { 2 } }
+    fn close() {}
+    fn device_channels() -> u32 { channels.to_u32() }
+    fn write(samples: [f32]) {
+        let all = std.sync.Shared.with_mutex(heard) { mut h =>
+            h.append_cloned(samples.to_vec())
+            h.len()
+        }
+        std.sync.Shared.with_mutex(count) { mut n => n += ear.RENDER_BLOCK }
+        if all >= most { let _ = orders.send(Order.Quit) }
+    }
+    fn clear() {}
+    fn written() -> u64 { std.sync.Shared.with_mutex(count) { mut n => n } }
+    fn played() -> u64 { std.sync.Shared.with_mutex(count) { mut n => n } }
+    fn run(_on: bool) {}
+    fn gain(_gain: f32) {}
+}
+
+priv fn test_data() -> ear.EngineData needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.NotFound } {
+    let folder = std.sys.Env.var("ADM_PLAYER_DATA") ?? fail std.NotFound {}
+    ear.EngineData {
+        common_definitions: std.sys.Fs.read("$folder/2094_common_definitions.xml")?, design: std.sys.Fs.read("$folder/Design_5200_100_random.dat")?
+        bear: std.sys.Fs.read("$folder/default_small.tf")?, filters: test_filters()
+    }
+}
+
+/// The filters of the Dodo and Apap render modes, which are not on every machine.
+priv fn test_filters() -> Vec<ear.FilterFile> needs { std.sys.Fs } {
+    let files: Vec<ear.FilterFile> = []
+    for name in ear.FILTER_FILES {
+        let contents = std.sys.Fs.read("../local/filters/$name") catch { _ => continue }
+        files.push(ear.FilterFile { name: name.clone(), contents })
+    }
+    files
+}
+
+/// What comes out of the player for these orders, with what it says.
+priv fn listen(data: ear.EngineData, given: [Order], channels: u64, most: u64) -> (Vec<f32>, Vec<str>) needs { std.sys.Fs } {
+    let orders = std.sync.Channel.new<Order>(0)
+    for o in given { let _ = orders.send(o.clone()) }
+    let news = std.sync.Shared.new_mutex<News>(News {})
+    let heard = std.sync.Shared.new_mutex<Vec<f32>>([])
+    provide { Eager(orders, heard, channels, most) } { render_loop(data, orders, news) }
+    std.sync.Channel.release(move orders)
+    let notices = std.sync.Shared.with_mutex(news) { mut n => n.notices.clone() }
+    let samples = std.sync.Shared.with_mutex(heard) { mut h => h.clone() }
+    std.sync.Shared.release_mutex(move news)
+    std.sync.Shared.release_mutex(move heard)
+    (samples, notices)
+}
+
+/// The same from the renderer itself.
+priv fn rendered(data: ear.EngineData, output: u64, mode: ear.RenderMode, from: u64, edit: ear.Edit, blocks: u64) -> Vec<f32> fails { ear.AdmError } {
+    let song = demo.Song.new(data.common_definitions)?
+    provide { media.io.Source = demo.Source.Song(song, 0) } {
+        let session = ear.Session.open(data, ear.OUTPUTS[output], mode)?
+        session.edit(12, edit)
+        session.seek(from)
+        let block: Vec<f32> = Vec.filled(ear.RENDER_BLOCK * session.channels(), 0.0)
+        let all: Vec<f32> = []
+        for _ in 0..blocks {
+            let _ = session.read(mut block)?
+            all.append_cloned(block)
+        }
+        all
+    }
+}
+
+priv fn moved() -> ear.Edit { ear.Edit { position: .Some(ear.Vec3 { x: -1.0, y: -0.5, z: 0.25 }), gain: 0.5 } }
+
+test "after a move, a seek and another output the device gets the render from there" {
+    provide { std.sys.Host } {
+        let data = test_data()?
+        let renders: Vec<(u64, ear.RenderMode)> = [(7, ear.RenderMode.Bear)]
+        for mode in data.modes() { renders.push((0, mode)) }
+        for (output, mode) in renders {
+            let given = [Order.Open { choice: Choice.Demo }, Order.Output { index: output, mode }, Order.Edit { item: 12, edit: moved() }, Order.Seek { sample: 960_000 }]
+            let want = rendered(data, output, mode, 960_000, moved(), 6)?
+            let (got, _) = listen(data, given, 24, want.len())
+            assert got == want
+        }
+    }
+}
+
+test "a file that cannot be opened leaves the one that plays" {
+    provide { std.sys.Host } {
+        let data = test_data()?
+        let given = [Order.Open { choice: Choice.Demo }, Order.Seek { sample: 480_000 }, Order.Open { choice: Choice.File { path: "/nowhere/none.wav" } }]
+        let want = rendered(data, 0, .Bear, 480_000, ear.Edit {}, 2)?
+        let (got, notices) = listen(data, given, 2, want.len())
+        assert got == want
+        assert notices[notices.len() - 1].starts_with("none.wav")
+    }
+}
+
+test "a device with two channels gets both sides of a layout" {
+    provide { std.sys.Host } {
+        let data = test_data()?
+        let gains = ear.OUTPUTS[2].fold()
+        let want = folded(rendered(data, 2, .Bear, 960_000, ear.Edit {}, 2)?, gains)
+        let given = [Order.Open { choice: Choice.Demo }, Order.Output { index: 2, mode: .Bear }, Order.Seek { sample: 960_000 }]
+        let (got, _) = listen(data, given, 2, want.len())
+        assert got == want
+    }
+}
+
+/// Half a second of one channel at half of full scale.
+priv fn small_file() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let samples: u32 = 24000
+    out.push_bytes(std.bytes.of_str("RIFF"))
+    out.push_u32_le(36 + samples * 2)
+    out.push_bytes(std.bytes.of_str("WAVEfmt "))
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(48000)
+    out.push_u32_le(96000)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_bytes(std.bytes.of_str("data"))
+    out.push_u32_le(samples * 2)
+    for _ in 0..samples { out.push_u16_le(16384) }
+    out.view_of().to_vec()
+}
+
+priv fn written_as(data: ear.EngineData, job: Job) -> player.Writing needs { std.sys.Fs } {
+    let jobs = std.sync.Channel.new<Job>(0)
+    let progress = std.sync.Shared.new_mutex<player.Writing>(player.Writing.No)
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let _ = jobs.send(job.clone())
+    std.sync.Channel.close(jobs)
+    write_loop(data, jobs, progress, stop)
+    let result = std.sync.Shared.with_mutex(progress) { mut p => p.clone() }
+    std.sync.Channel.release(move jobs)
+    std.sync.Shared.release_mutex(move progress)
+    std.sync.Shared.release_atomic(move stop)
+    result
+}
+
+test "files are written, and not left behind when that fails" {
+    provide { std.sys.Host } {
+        let data = test_data()?
+        let folder = std.r#test.TempDir.new()?
+        defer { folder.close() catch { _ => {} } }
+        let source = folder.join("small.wav")?
+        std.sys.Fs.write(source, small_file())?
+        let job = Job { choice: Choice.File { path: source.clone() }, path: folder.join("out.wav")?, edits: [], format: 1, output: 2 }
+        assert written_as(data, job) is .Done { .. }
+        provide { media.io.Source = media.io.fs.Source.File(job.path) } {
+            let (file, _) = ear.AudioFile.open(data.common_definitions, ear.RENDER_BLOCK)?
+            assert file.channels == 6
+            assert file.length == 24000
+        }
+        job.choice = Choice.File { path: folder.join("missing.wav")? }
+        assert written_as(data, job) is .Failed { .. }
+        let left: Vec<u8> = std.sys.Fs.read(job.path) catch { _ => [] }
+        assert left.is_empty()
+    }
+}

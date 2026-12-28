@@ -1,0 +1,185 @@
+// Port of libear src/object_based/polar_extent.hpp, polar_extent.cpp, polar_extent_core.hpp and polar_extent_scalar.cpp.
+namespace ear
+
+/// Pans sounds that have a size (width, height and depth) by panning a spread of points on the sphere, each weighted by
+/// how far inside the sound's shape it is. Sounds without a size are panned as points. Unlike libear, which sums the
+/// points in single precision, everything is in double precision.
+pub struct ExtentPanner {
+    pub panner: Panner
+    priv points: Vec<Vec3>
+    /// Gain of point p for loudspeaker s at [p * speakers + s]
+    priv point_gains: Vec<f64>
+}
+
+// Degrees over which the weight of points falls from 1 to 0 at the edge of the shape
+priv const FADE_WIDTH: f64 = 10.0
+
+// Rows of points from the bottom to the top of the sphere, 5 degrees apart
+priv const EXTENT_ROWS: u64 = 37
+
+pub fn ExtentPanner.new(move panner: Panner) -> ExtentPanner fails { Error } {
+    // Points spread evenly over the sphere: each row has a number of points in proportion to its length
+    let points: Vec<Vec3> = []
+    let spans = (EXTENT_ROWS - 1).to_f64()
+    for row in 0..EXTENT_ROWS {
+        let elevation = -90.0 + row.to_f64() * (180.0 / spans)
+        let radius = (elevation / DEGREES).cos()
+        let count = std.num.max((radius * 2.0 * spans).round().to_u64(), 1)
+        for i in 0..count { points.push(direction(i.to_f64() * (360.0 / count.to_f64()), elevation)) }
+    }
+    let speakers = panner.outputs
+    let point_gains: Vec<f64> = Vec.filled(points.len() * speakers, 0.0)
+    for p in 0..points.len() {
+        if !panner.handle(points[p], mut point_gains[p * speakers..(p + 1) * speakers]) { fail Error.Unpannable }
+    }
+    ExtentPanner { panner, points, point_gains }
+}
+
+/// Set the gains of a sound at a position (not normalised: its distance matters) with a size, one per loudspeaker.
+pub fn ExtentPanner.handle(e: ExtentPanner, position: Vec3, width: f64, height: f64, depth: f64, mut gains: [f64]) fails { Error } {
+    let distance = position.norm()
+    if depth == 0.0 {
+        e.spread(position, size_at(width, distance), size_at(height, distance), mut gains)?
+        return
+    }
+    // A sound with depth is the mean of the sound at its near end and at its far end
+    let n = e.panner.outputs
+    let near = (distance - depth / 2.0).max(0.0)
+    let far = (distance + depth / 2.0).max(0.0)
+    let near_gains: [f64; 48] = [0.0; 48]
+    let far_gains: [f64; 48] = [0.0; 48]
+    e.spread(position, size_at(width, near), size_at(height, near), mut near_gains[0..n])?
+    e.spread(position, size_at(width, far), size_at(height, far), mut far_gains[0..n])?
+    for i in 0..n { gains[i] = ((near_gains[i] * near_gains[i] + far_gains[i] * far_gains[i]) / 2.0).sqrt() }
+}
+
+/// The size in degrees a sound takes up when it is at a distance: all around the listener at the centre, the size it was
+/// given at distance 1, and smaller further away.
+priv fn size_at(extent: f64, distance: f64) -> f64 {
+    let size = interp(extent, [0.0, 360.0], [0.2, 1.0])
+    let at_one = 4.0 * size.atan2(1.0) * DEGREES
+    interp(4.0 * size.atan2(distance) * DEGREES, [0.0, at_one, 360.0], [0.0, extent, 360.0])
+}
+
+pub fn ExtentPanner.spread(e: ExtentPanner, position: Vec3, width: f64, height: f64, mut gains: [f64]) fails { Error } {
+    // The shape is never smaller than the fade at its edge; smaller sounds are a mix of the point source and the
+    // smallest shape
+    let amount_spread = interp(width.max(height), [0.0, FADE_WIDTH], [0.0, 1.0])
+    let amount_point = 1.0 - amount_spread
+    let n = e.panner.outputs
+    for i in 0..n { gains[i] = 0.0 }
+    if amount_point > 1e-10 {
+        let point: [f64; 48] = [0.0; 48]
+        if !e.panner.handle(position, mut point) { fail Error.Unpannable }
+        for i in 0..n { gains[i] = gains[i] + amount_point * point[i] * point[i] }
+    }
+    if amount_spread > 1e-10 {
+        let shape = Shape.new(position, width.max(FADE_WIDTH / 2.0), height.max(FADE_WIDTH / 2.0))
+        let total: [f64; 48] = [0.0; 48]
+        for p in 0..e.points.len() {
+            let weight = shape.weight(e.points[p])
+            if weight != 0.0 {
+                let row: [f64] = e.point_gains.view_of()[p * n..(p + 1) * n]
+                for s in 0..n { total[s] = total[s] + weight * row[s] }
+            }
+        }
+        let sum: f64 = 0.0
+        for s in 0..n { sum += total[s] * total[s] }
+        for s in 0..n { gains[s] = gains[s] + amount_spread * total[s] * total[s] / sum }
+    }
+    for i in 0..n { gains[i] = gains[i].sqrt() }
+}
+
+/// The weighting function set up for one shape: the basis that turns points to face the shape (flipped so the shape is
+/// wider than tall), then the limits that map distances from its centre to weights.
+@derive(Copy)
+priv struct Shape {
+    x: Vec3
+    y: Vec3
+    z: Vec3
+    circular: bool
+    circle_test_x: f64
+    circle_test_y: f64
+    circle_x: f64
+    circle_y: f64
+    cos_start: f64
+    cos_end: f64
+    sin_start: f64
+    sin_end: f64
+    slope: f64
+    intercept: f64
+}
+
+pub fn Shape.new(position: Vec3, width_degrees: f64, height_degrees: f64) -> Shape {
+    let pi = std.f64.PI
+    let width = width_degrees / DEGREES / 2.0
+    let height = height_degrees / DEGREES / 2.0
+
+    // Axes that turn the points to face the position; a position at the centre faces the front, and positions at the
+    // poles, where every azimuth is the same place, get azimuth 0
+    let norm = position.norm()
+    let facing = if norm < 1e-10 { FRONT } else { position.divided(norm) }
+    let elevation = facing.elevation()
+    let azimuth = if elevation.abs() > 90.0 - 1e-5 { 0.0 } else { facing.azimuth() }
+    let (x, y, z) = local_axes(azimuth, elevation)
+
+    // From here on the shape is wider than it is tall: a tall shape is turned onto its side
+    if height > width {
+        let tall = height
+        height = width
+        width = tall
+        let side = x
+        x = z
+        z = side.scaled(-1.0)
+    }
+
+    // Widths from 90 to 180 degrees are stretched so that the ends of the shape meet at the back, fully for shapes less
+    // than 45 degrees tall and not at all for shapes more than 90 degrees tall
+    let stretched = interp(width, [0.0, pi / 2.0, pi], [0.0, pi / 2.0, pi + height])
+    width = interp(height, [0.0, pi / 4.0, pi / 2.0, pi], [stretched, stretched, width, width])
+
+    // The shape is a straight band with half a circle on each end, or just a circle. Weights fall from 1 at the edge of
+    // the shape to 0 a fade width outside it.
+    let circle = width - height
+    let start = height
+    let end = height + FADE_WIDTH / DEGREES
+    let slope = 1.0 / (start - end)
+    Shape {
+        x, y, z
+        circular: circle < 1e-6
+        circle_test_x: 0.0 - circle.cos()
+        circle_test_y: circle.sin()
+        circle_x: circle.sin()
+        circle_y: circle.cos()
+        cos_start: if start < pi { start.cos() } else { -1.0 }
+        cos_end: if end < pi { end.cos() } else { 0.0 - (1.0 + 1e-6) }
+        sin_start: if start < pi / 2.0 { start.sin() } else { 1.0 }
+        sin_end: if end < pi / 2.0 { end.sin() } else { 1.0 + 1e-6 }
+        slope
+        intercept: (0.0 - slope) * end
+    }
+}
+
+/// Weight of a point from the cosine of its angle from the centre of a circle. The cosine is kept in range, as rounding
+/// can take it just outside, which libear does not guard against.
+pub fn Shape.from_cos(s: Shape, cos: f64) -> f64 {
+    if cos >= s.cos_start { return 1.0 }
+    if cos <= s.cos_end { return 0.0 }
+    s.slope * cos.clamp(-1.0, 1.0).acos() + s.intercept
+}
+
+/// Weight of a point from the sine of its angle from the middle line of the band.
+pub fn Shape.from_sin(s: Shape, sin: f64) -> f64 {
+    if sin <= s.sin_start { return 1.0 }
+    if sin >= s.sin_end { return 0.0 }
+    s.slope * sin.min(1.0).asin() + s.intercept
+}
+
+pub fn Shape.weight(s: Shape, point: Vec3) -> f64 {
+    let y = point.dot(s.y)
+    if s.circular { return s.from_cos(y) }
+    // Both ends of the shape are the same, so the point is moved to the right half
+    let x = point.dot(s.x).abs()
+    let z = point.dot(s.z)
+    if x * s.circle_test_x + y * s.circle_test_y >= 0.0 { s.from_sin(z.abs()) } else { s.from_cos(x * s.circle_x + y * s.circle_y) }
+}

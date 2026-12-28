@@ -7,3 +7,6 @@
 [submodule "ear-production-suite"]
 	path = ear-production-suite
 	url = git@github.com:ebu/ear-production-suite.git
+[submodule "blood/vendor/blood-media"]
+	path = blood/vendor/blood-media
+	url = git@github.com:mweinbach/blood-media.git

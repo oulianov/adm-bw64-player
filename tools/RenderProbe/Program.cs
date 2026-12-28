@@ -1,6 +1,8 @@
 // Renders a file in stereo and in each binaural mode (BEAR, Dodo, Apap) without playing it, and prints what the renders are made of:
 // energy per frequency band over three 20 s excerpts, and peak level, clipped samples and speed over the whole file.
 //   dotnet run --project tools/RenderProbe -c Release -- file.wav
+// Or writes a render as raw 32-bit float samples, to compare it with another renderer's:
+//   dotnet run --project tools/RenderProbe -c Release -- file.wav --raw out.f32 7.1.4 [start seconds] [length seconds] [Bear|Dodo|Apap] [degrees the head is turned to the left]
 using System.Diagnostics;
 using System.Numerics;
 using AdmBw64Player;
@@ -10,6 +12,10 @@ using AdmBw64Player.Ear;
 
 const int rate = 48000, n = 16384;
 string file = args[0];
+if (args.Length > 1 && args[1] == "--raw") {
+    WriteRaw(args);
+    return;
+}
 BearData? bear = Player.FindBearData() is string bearPath ? BearData.Load(bearPath) : null;
 DodoData? dodo = Player.FindDodoData() is string dodoFolder ? DodoData.Load(dodoFolder) : null;
 ApapData? apap = Player.FindApapData() is string apapFolder ? ApapData.Load(apapFolder) : null;
@@ -58,3 +64,23 @@ foreach ((string name, OutputLayout layout, RenderMode mode) in new[] { ("Stereo
 }
 foreach (string name in results.Keys.Where(name => name != "Stereo"))
     Console.WriteLine((name.Replace("Binaural ", "") + " - stereo").PadRight(18) + string.Join("", results["Stereo"].Select((v, i) => (10 * Math.Log10(results[name][i] / v)).ToString("+0.0;-0.0").PadLeft(9))));
+
+static void WriteRaw(string[] args) {
+    OutputLayout layout = OutputLayout.Presets.Single(preset => preset.Name == args[3]);
+    BearData? bear = Player.FindBearData() is string path ? BearData.Load(path) : null;
+    DodoData? dodo = Player.FindDodoData() is string dodoFolder ? DodoData.Load(dodoFolder) : null;
+    ApapData? apap = Player.FindApapData() is string apapFolder ? ApapData.Load(apapFolder) : null;
+    using AdmRenderer renderer = new(args[0], layout, bear, dodo, apap) { Mode = args.Length > 6 ? Enum.Parse<RenderMode>(args[6]) : RenderMode.Bear };
+    double Number(int index, double fallback) => args.Length > index ? double.Parse(args[index], System.Globalization.CultureInfo.InvariantCulture) : fallback;
+    double turn = Number(7, 0) * Math.PI / 180;
+    renderer.HeadPose = new(default, Math.Cos(turn / 2), 0, 0, -Math.Sin(turn / 2));
+    long start = (long)Math.Round(Number(4, 0) * renderer.SampleRate);
+    long left = Math.Min((long)Math.Round(Number(5, 1e9) * renderer.SampleRate), renderer.Length - start);
+    using FileStream output = File.Create(args[2]);
+    float[] block = [];
+    for (int frames; left > 0; start += frames, left -= frames) {
+        frames = (int)Math.Min(left, 1024);
+        renderer.Render(start, frames, ref block);
+        output.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(block.AsSpan(0, frames * layout.ChannelCount)));
+    }
+}

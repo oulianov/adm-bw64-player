@@ -1,0 +1,414 @@
+// Port of the signal flow of visr_bear: top.cpp, dsp.cpp, control.cpp, per_ear_delay.cpp, select_brir.cpp,
+// brir_interpolation_controller.cpp, listener_adaptation.cpp, gain_calc_objects.cpp, direct_diffuse_split.cpp,
+// direct_delay_calc.cpp, gain_norm.cpp, static_delay_calc.cpp, direct_speakers_gain_calc.cpp,
+// direct_speakers_delay_calc.cpp, direct_speakers_gain_norm.cpp and gain_calc_hoa.cpp.
+namespace ear
+
+/// What VISR's delay with third-order Lagrange interpolation adds to every delay asked of it, in samples.
+priv const INTERPOLATOR_DELAY: f64 = 1.5
+
+/// An object or bed channel, panned over the virtual loudspeakers through a delay of its own for each ear. Gains and
+/// delays are kept for the end of the previous block and of the current one, to move between them. Objects and bed
+/// channels have the same state, so that one can turn into the other while it plays.
+priv struct BearSource {
+    item: u64
+    channel: u64
+    delay: DelayLine
+    track: ObjectTrack
+    /// Gains of a bed channel before compensation, which only change with the head
+    raw: Vec<f64>
+    raw_valid: bool = false
+    gains: Vec<f32>
+    previous_gains: Vec<f32>
+    diffuse: Vec<f32>
+    previous_diffuse: Vec<f32>
+    left: f64 = 0.0
+    right: f64 = 0.0
+    previous_left: f64 = 0.0
+    previous_right: f64 = 0.0
+}
+
+priv struct BearHoaChannel {
+    channel: u64
+    acn: u64
+    scale: f64
+    gains: Vec<f32>
+    previous_gains: Vec<f32>
+}
+
+priv struct BearHoa {
+    channels: Vec<BearHoaChannel>
+    rotation: ShRotation
+    listener: Rotation = NO_ROTATION
+    bus: Channels
+    irs: FilterMatrix
+    decoded: Channels
+    left_delay: DelayLine
+    right_delay: DelayLine
+}
+
+/// The BEAR (Binaural EBU ADM Renderer): renders to headphones by panning sounds over virtual loudspeakers and filtering
+/// each loudspeaker with the binaural room impulse responses (BRIRs) of a data file, following the head. Output channel
+/// 0 is the left ear, 1 the right ear.
+pub struct BearRenderer {
+    priv data: BearData
+    priv block: u64
+    priv sample_rate: f64
+    /// The delay in samples of a sound from the front: its way to the ears, and the lead-in of the impulse responses
+    /// before their onset.
+    pub latency: u64
+    priv objects: ObjectGains
+    priv beds: BedGains
+    priv sources: Vec<BearSource>
+    priv view_turns: Vec<Rotation>
+    priv current_view: u64 = 0
+    priv previous_view: u64 = 0
+    /// Orientation of the head once the turn of the selected view is taken out, which is what is left to apply to
+    /// positions
+    priv listener: Rotation = NO_ROTATION
+    priv fresh: bool = true
+    priv brir_bus: Channels
+    priv diffuse_bus: Channels
+    priv brirs: FilterMatrix
+    priv brir_inputs: Vec<u64>
+    priv brir_outputs: Vec<u64>
+    priv decorrelators: FilterMatrix
+    priv decorrelated: Channels
+    priv static_delays: Vec<DelayLine>
+    priv static_delay: Vec<f64>
+    priv previous_static_delay: Vec<f64>
+    priv left: Vec<f32>
+    priv right: Vec<f32>
+    /// The ambisonics part, when the file has any: none or one
+    priv hoa: Vec<BearHoa>
+}
+
+/// Prepare to render items of a file, which `process` is given again for every block. Fails for a sample rate that is
+/// not that of the data, and for metadata the BEAR does not render (bed channels locked to a screen edge).
+pub fn BearRenderer.new(move data: BearData, items: Vec<Item>, block: u64, sample_rate: u64) -> BearRenderer fails { Error } {
+    if sample_rate != data.sample_rate { fail Error.SampleRate }
+    let speakers = data.speakers()
+    let objects = ObjectGains.new(data.layout)?
+    let beds = BedGains.new(data.layout)?
+
+    let view_turns: Vec<Rotation> = []
+    let longest: f64 = 0.0
+    for v in 0..data.views.len() {
+        // The turn of the head for this view, which is around the vertical axis
+        view_turns.push(Rotation.around_z(0.0 - data.views[v].x.atan2(data.views[v].y)))
+        for s in 0..speakers { longest = longest.max(data.delay(v, s, 0)).max(data.delay(v, s, 1)) }
+    }
+    let longest_static = (longest + INTERPOLATOR_DELAY).ceil().to_u64()
+    let longest_direct = longest_static + data.decorrelation_delay
+
+    // Sound counts as arrived when the front response first reaches a tenth of its peak
+    let front = data.brir(0, data.front, 0)
+    let peak: f32 = 0.0
+    for x in front { peak = peak.max(x.abs()) }
+    let onset: u64 = 0
+    while front[onset].abs() < 0.1 * peak { onset += 1 }
+    let way = (data.delay(0, data.front, 0) + data.delay(0, data.front, 1)) / 2.0 + data.decorrelation_delay.to_f64()
+    let latency = (way + INTERPOLATOR_DELAY + onset.to_f64()).round_ties_even().to_u64()
+
+    let sources: Vec<BearSource> = []
+    let hoa_channels: Vec<BearHoaChannel> = []
+    for i in 0..items.len() {
+        match items[i] {
+            .Object { channel, blocks } => sources.push(BearSource.new(i, channel, blocks, speakers, block, longest_direct)),
+            .Bed { channel, metadata } => {
+                if metadata.position.screen_edge_lock { fail Error.UnsupportedMetadata }
+                sources.push(BearSource.new(i, channel, [], speakers, block, longest_direct))
+            },
+            .Hoa { channels, metadata } => {
+                if channels.len() != metadata.orders.len() || channels.len() != metadata.degrees.len() { fail Error.UnsupportedMetadata }
+                for c in 0..channels.len() {
+                    let order = metadata.orders[c]
+                    let degree = metadata.degrees[c]
+                    if order < 0 || degree.abs() > order { fail Error.UnsupportedMetadata }
+                    let acn = (order * order + order + degree).to_u64()
+                    let .Some(scale) = metadata.normalization.to_sn3d(order, degree) else { fail Error.UnsupportedMetadata }
+                    // Orders above what the data file decodes are left out
+                    if acn < data.hoa_channels {
+                        hoa_channels.push(BearHoaChannel {
+                            channel: channels[c], acn, scale
+                            gains: Vec.filled(data.hoa_channels, 0.0), previous_gains: Vec.filled(data.hoa_channels, 0.0)
+                        })
+                    }
+                }
+            },
+        }
+    }
+
+    let decorrelators = FilterMatrix.new(speakers, speakers, block, data.decorrelator_length)
+    let each: Vec<u64> = []
+    let static_delays: Vec<DelayLine> = []
+    let brir_inputs: Vec<u64> = []
+    let brir_outputs: Vec<u64> = []
+    for s in 0..speakers {
+        each.push(s)
+        static_delays.push(DelayLine.new(block, longest_static))
+        for ear in 0..2 {
+            brir_inputs.push(s * 2 + ear)
+            brir_outputs.push(ear)
+        }
+    }
+    decorrelators.set_routes(each, each, data.decorrelators, false)
+
+    let hoa: Vec<BearHoa> = []
+    if !hoa_channels.is_empty() {
+        let inputs: Vec<u64> = []
+        let outputs: Vec<u64> = []
+        for i in 0..data.hoa_channels * 2 {
+            inputs.push(i / 2)
+            outputs.push(i % 2)
+        }
+        let irs = FilterMatrix.new(data.hoa_channels, 2, block, data.hoa_length)
+        irs.set_routes(inputs, outputs, data.hoa_irs, false)
+        let longest_hoa = (data.hoa_delay + INTERPOLATOR_DELAY).ceil().to_u64()
+        hoa.push(BearHoa {
+            channels: hoa_channels, rotation: ShRotation.new(data.hoa_order)
+            bus: Channels.new(data.hoa_channels, block), irs, decoded: Channels.new(2, block)
+            left_delay: DelayLine.new(block, longest_hoa), right_delay: DelayLine.new(block, longest_hoa)
+        })
+    }
+    let brirs = FilterMatrix.new(speakers * 2, 2, block, data.brir_length)
+    BearRenderer {
+        data, block, sample_rate: sample_rate.to_f64(), latency, objects, beds, sources, view_turns
+        brir_bus: Channels.new(speakers * 2, block), diffuse_bus: Channels.new(speakers, block)
+        brirs, brir_inputs, brir_outputs, decorrelators, decorrelated: Channels.new(speakers, block)
+        static_delays, static_delay: Vec.filled(speakers * 2, 0.0), previous_static_delay: Vec.filled(speakers * 2, 0.0)
+        left: Vec.filled(block, 0.0), right: Vec.filled(block, 0.0), hoa
+    }
+}
+
+pub fn BearSource.new(item: u64, channel: u64, blocks: Vec<Block>, speakers: u64, block: u64, longest: u64) -> BearSource {
+    BearSource {
+        item, channel, delay: DelayLine.new(block, longest), track: ObjectTrack.new(blocks, speakers)
+        raw: Vec.filled(speakers, 0.0)
+        gains: Vec.filled(speakers, 0.0), previous_gains: Vec.filled(speakers, 0.0)
+        diffuse: Vec.filled(speakers, 0.0), previous_diffuse: Vec.filled(speakers, 0.0)
+    }
+}
+
+/// Take a change to an item's metadata into account. The sound moves to where it now is over the next block.
+pub fn BearRenderer.changed(mut r: BearRenderer, items: Vec<Item>, item: u64) {
+    for s in mut r.sources {
+        if s.item == item { s.forget(items) }
+    }
+}
+
+pub fn BearSource.forget(mut s: BearSource, items: Vec<Item>) {
+    s.raw_valid = false
+    if items[s.item] is .Object { blocks, .. } { ObjectTrack.invalidate(mut s.track, blocks) }
+}
+
+/// Render one block of the file's channels, those that are not active being silent (muted). The block starts at sample
+/// `start` of the file, which selects the metadata that applies. The head's orientation is that of the end of the block,
+/// and the sound moves there smoothly from that of the block before.
+pub fn BearRenderer.process(mut r: BearRenderer, items: Vec<Item>, input: Channels, start: u64, head: Rotation, mut output: Channels) fails { Error } {
+    let block = r.block
+    let speakers = r.data.speakers()
+    r.listen(items, head)
+    if r.fresh {
+        // Nothing came before this block: its gains and delays start where they are at its first sample
+        r.control(items, start.to_f64() / r.sample_rate)?
+        r.advance()
+        r.load_view(false)
+        r.fresh = false
+    } else if r.current_view != r.previous_view {
+        r.load_view(true)
+    }
+    // Like the BEAR, each block moves to the gains that apply at its end
+    r.control(items, (start + block).to_f64() / r.sample_rate)?
+
+    r.brir_bus.clear()
+    r.diffuse_bus.clear()
+    let ramp: f32 = 1.0 / block.to_f32()
+    for i in 0..r.sources.len() {
+        let channel = r.sources[i].channel
+        let active = channel < input.count() && input.active[channel]
+        let samples = input.of(if active { channel } else { 0 })
+        if r.sources[i].delay.write(samples, active) {
+            let s = r.sources[i]
+            s.delay.read(mut r.left, s.previous_left, s.left)
+            s.delay.read(mut r.right, s.previous_right, s.right)
+            for o in 0..speakers {
+                let from = s.previous_gains[o]
+                let to = s.gains[o]
+                if from != 0.0 || to != 0.0 {
+                    let step = (to - from) * ramp
+                    r.brir_bus.add(o * 2, r.left, from + step, step)
+                    r.brir_bus.add(o * 2 + 1, r.right, from + step, step)
+                }
+            }
+        }
+        if active {
+            let s = r.sources[i]
+            for o in 0..speakers {
+                let from = s.previous_diffuse[o]
+                let to = s.diffuse[o]
+                if from != 0.0 || to != 0.0 {
+                    let step = (to - from) * ramp
+                    r.diffuse_bus.add(o, samples, from + step, step)
+                }
+            }
+        }
+    }
+
+    // The diffuse parts are decorrelated per loudspeaker, then delayed like that loudspeaker's BRIRs expect
+    r.decorrelators.process(r.diffuse_bus, mut r.decorrelated)
+    for s in 0..speakers {
+        if r.static_delays[s].write(r.decorrelated.of(s), true) {
+            r.static_delays[s].read(mut r.left, r.previous_static_delay[s * 2], r.static_delay[s * 2])
+            r.brir_bus.add(s * 2, r.left, 1.0, 0.0)
+            r.static_delays[s].read(mut r.right, r.previous_static_delay[s * 2 + 1], r.static_delay[s * 2 + 1])
+            r.brir_bus.add(s * 2 + 1, r.right, 1.0, 0.0)
+        }
+    }
+    r.brirs.process(r.brir_bus, mut output)
+    for hoa in mut r.hoa { hoa.process(input, ramp, r.data.hoa_delay + INTERPOLATOR_DELAY, mut r.left, mut output) }
+    r.advance()
+}
+
+pub fn BearHoa.process(mut h: BearHoa, input: Channels, ramp: f32, delay: f64, mut scratch: [f32], mut output: Channels) {
+    h.bus.clear()
+    for c in h.channels {
+        if c.channel >= input.count() || !input.active[c.channel] { continue }
+        for j in 0..c.gains.len() {
+            let from = c.previous_gains[j]
+            let to = c.gains[j]
+            if from != 0.0 || to != 0.0 {
+                let step = (to - from) * ramp
+                h.bus.add(j, input.of(c.channel), from + step, step)
+            }
+        }
+    }
+    h.irs.process(h.bus, mut h.decoded)
+    if h.left_delay.write(h.decoded.of(0), true) {
+        h.left_delay.read(mut scratch, delay, delay)
+        output.add(0, scratch, 1.0, 0.0)
+    }
+    if h.right_delay.write(h.decoded.of(1), true) {
+        h.right_delay.read(mut scratch, delay, delay)
+        output.add(1, scratch, 1.0, 0.0)
+    }
+}
+
+/// Forget everything played, as needed before rendering from another position.
+pub fn BearRenderer.reset(mut r: BearRenderer) {
+    r.fresh = true
+    for s in mut r.sources { s.delay.reset() }
+    for d in mut r.static_delays { d.reset() }
+    r.decorrelators.reset()
+    r.brirs.reset()
+    for hoa in mut r.hoa {
+        hoa.irs.reset()
+        hoa.left_delay.reset()
+        hoa.right_delay.reset()
+    }
+}
+
+/// Use the responses of the selected view.
+pub fn BearRenderer.load_view(mut r: BearRenderer, crossfade: bool) {
+    let size = r.data.speakers() * 2 * r.data.brir_length
+    let from = r.current_view * size
+    r.brirs.set_routes(r.brir_inputs, r.brir_outputs, r.data.brirs.view_of()[from..from + size], crossfade)
+}
+
+/// Take a new head pose into account: pick the view whose BRIRs were measured closest to where the head looks, and keep
+/// the turn between that view and the head to apply to the positions of sounds.
+pub fn BearRenderer.listen(mut r: BearRenderer, items: Vec<Item>, head: Rotation) {
+    let orientation = head.normalized()
+    let look = orientation.inverse().rotate(FRONT)
+    r.current_view = 0
+    for v in 1..r.data.views.len() {
+        if r.data.views[v].dot(look) > r.data.views[r.current_view].dot(look) { r.current_view = v }
+    }
+    let residual = r.view_turns[r.current_view].after(orientation)
+    if !residual.near(r.listener) {
+        r.listener = residual
+        for s in mut r.sources { s.forget(items) }
+    }
+    // The HOA decoder has a single view, so all of the head's turn is applied to the sound field
+    for hoa in mut r.hoa {
+        if orientation != hoa.listener {
+            hoa.listener = orientation
+            hoa.rotation.set(orientation)
+        }
+    }
+}
+
+/// Compute the gains and delays that apply at a time in seconds, for the current head pose.
+pub fn BearRenderer.control(mut r: BearRenderer, items: Vec<Item>, time: f64) fails { Error } {
+    let n = r.data.speakers()
+    let v = r.current_view
+    // The direct gains of all loudspeakers, then the diffuse gains
+    let gains: [f64; 96] = [0.0; 96]
+    let total: [f64; 48] = [0.0; 48]
+    for s in mut r.sources {
+        let compensation: f64 = 1.0
+        let delays: (f64, f64) = (0.0, 0.0)
+        match items[s.item] {
+            .Object { blocks, .. } => {
+                let direct: [f64; 48] = [0.0; 48]
+                let diffuse: [f64; 48] = [0.0; 48]
+                ObjectTrack.at(mut s.track, r.objects, r.listener, blocks, time, mut direct[0..n], mut diffuse[0..n])?
+                for o in 0..n {
+                    gains[o] = direct[o]
+                    gains[n + o] = diffuse[o]
+                    total[o] = direct[o] + diffuse[o]
+                }
+                delays = r.data.direct_delays(total[0..n], v)
+                compensation = r.data.compensation(gains[0..2 * n], delays.0, delays.1, v)
+            },
+            .Bed { metadata, .. } => {
+                if !s.raw_valid {
+                    r.beds.calculate(turned_bed(metadata, r.listener), mut s.raw)?
+                    s.raw_valid = true
+                }
+                for o in 0..n {
+                    gains[o] = s.raw[o]
+                    gains[n + o] = 0.0
+                }
+                delays = r.data.direct_delays(gains[0..n], v)
+                compensation = r.data.bed_compensation(gains[0..n], v)
+            },
+            .Hoa { .. } => {},
+        }
+        for o in 0..n {
+            s.gains[o] = (compensation * gains[o]).to_f32()
+            s.diffuse[o] = (compensation * gains[n + o]).to_f32()
+        }
+        s.left = delays.0 + INTERPOLATOR_DELAY
+        s.right = delays.1 + INTERPOLATOR_DELAY
+    }
+    for s in 0..n {
+        r.static_delay[s * 2] = r.data.delay(v, s, 0) + INTERPOLATOR_DELAY
+        r.static_delay[s * 2 + 1] = r.data.delay(v, s, 1) + INTERPOLATOR_DELAY
+    }
+    for hoa in mut r.hoa {
+        let size = hoa.rotation.channels
+        for c in mut hoa.channels {
+            for j in 0..c.gains.len() { c.gains[j] = (hoa.rotation.matrix[j * size + c.acn] * c.scale).to_f32() }
+        }
+    }
+}
+
+/// Make the gains and delays just computed those of the previous block.
+pub fn BearRenderer.advance(mut r: BearRenderer) {
+    for s in mut r.sources { s.advance() }
+    std.mem.swap(mut r.static_delay, mut r.previous_static_delay)
+    for hoa in mut r.hoa {
+        for c in mut hoa.channels { c.advance() }
+    }
+    r.previous_view = r.current_view
+}
+
+pub fn BearSource.advance(mut s: BearSource) {
+    std.mem.swap(mut s.gains, mut s.previous_gains)
+    std.mem.swap(mut s.diffuse, mut s.previous_diffuse)
+    s.previous_left = s.left
+    s.previous_right = s.right
+}
+
+pub fn BearHoaChannel.advance(mut c: BearHoaChannel) { std.mem.swap(mut c.gains, mut c.previous_gains) }

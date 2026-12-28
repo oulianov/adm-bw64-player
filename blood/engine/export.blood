@@ -1,0 +1,283 @@
+// Writes what is heard to a file: the ADM BW64 with the listener's edits, or a render to loudspeakers or headphones.
+// WAVE, BW64 and FLAC are written by blood-media.
+namespace ear
+
+@derive(Copy, Eq, Show)
+pub enum ExportFormat {
+    /// The file with its edits. Its audio is copied as it is.
+    Adm
+    /// The session's output as a WAVE of 24-bit samples, of 32-bit floating point samples, or as a 24-bit FLAC.
+    Wave24
+    WaveFloat
+    Flac
+}
+
+/// FLAC stores blocks of this many samples.
+priv const FLAC_BLOCK: u64 = 4096
+
+/// A file being written to the ambient `media.io.Sink`, a part at a time.
+pub struct Export {
+    pub session: Session
+    pub format: ExportFormat
+    pub written: u64 = 0
+    /// Samples beyond full scale that a file of 24-bit samples cannot hold.
+    pub clipped: u64 = 0
+    /// Highest sample, linear.
+    pub peak: f32 = 0.0
+    /// Loudness of the render, for layouts BS.1770 knows: none or one
+    priv meter: Vec<media.resample.LoudnessMeter> = []
+    priv muxer: Vec<media.container.StreamWavMuxer> = []
+    priv flac: Vec<media.audio.FlacEncoder> = []
+    priv flac_queue: Vec<Vec<i32>> = []
+    priv block: Vec<f32> = []
+    priv finished: bool = false
+    /// Where the format chunk and the audio of an ADM file are.
+    priv format_at: u64 = 0
+    priv data_at: u64 = 0
+}
+
+priv fn unwritable(e: media.core.Error) -> AdmError {
+    match e {
+        .LimitExceeded => AdmError.Unsupported { message: "The file would be too large for this format." },
+        .Unsupported => AdmError.Unsupported { message: "This cannot be written to this format." },
+        _ => AdmError.Invalid { message: "The file could not be written." },
+    }
+}
+
+priv fn wide_limits() -> media.core.Limits { media.core.Limits { max_side_data_bytes: 1_073_741_824, max_output_bytes: std.u64.MAX, max_channels: 0xffff } }
+
+/// Start to write the session's file or its output, from the start to the end of the file.
+pub fn Export.start(move session: Session, format: ExportFormat) -> Export needs { media.io.Source, media.io.Sink } fails { AdmError } {
+    let e = Export { session, format }
+    e.session.seek(0)
+    if format is .Adm {
+        e.start_adm()?
+        return e
+    }
+    let channels = e.session.channels()
+    let rate = e.session.file.sample_rate.to_u32()
+    let mask = e.session.output.mask
+    let layout = media.container.riff_channel_mask_to_layout(channels.to_u16(), mask, .Extensible)
+    e.block = Vec.filled(RENDER_BLOCK * channels, 0.0)
+    if mask != 0 { e.meter.push(media.resample.LoudnessMeter.new(rate, layout, wide_limits()) catch { x => fail unwritable(x) }) }
+
+    if format is .Flac {
+        if channels > 8 { fail AdmError.Unsupported { message: "FLAC holds up to 8 channels." } }
+        let options = media.audio.FlacEncodeOptions { sample_rate: rate, channels: channels.to_u8(), bits_per_sample: 24, compression_level: 5, block_size: FLAC_BLOCK.to_u16() }
+        e.flac.push(media.audio.FlacEncoder.with_options(options, wide_limits()) catch { x => fail unwritable(x) })
+        for _ in 0..channels { e.flac_queue.push([]) }
+        e.write_flac_header()?
+        return e
+    }
+    let (codec, sample, bits): (media.core.CodecId, media.core.SampleFormat, u16) = if format is .Wave24 { (.PcmS24Le, .S24, 24) } else { (.PcmF32Le, .F32, 32) }
+    let info = media.container.Info.new(.Wav, "wav", "audio/wav")
+    info.streams.push(media.core.StreamInfo {
+        index: 0, kind: .Audio, codec, time_base: media.core.Rational { num: 1, den: rate.to_i64() }
+        params: .Audio(media.core.AudioParams { sample_rate: rate, format: sample, layout, bits_per_coded_sample: bits })
+        extradata: [], tags: [], side_data: []
+    })
+    e.open_wave(info, channels > 2)?
+    e
+}
+
+pub fn Export.open_wave(mut e: Export, info: media.container.Info, extensible: bool) needs { media.io.Sink } fails { AdmError } {
+    let options = media.container.MuxOptions { limits: wide_limits(), write_tags: false, write_chapters: false }
+    let muxer = media.container.StreamWavMuxer.with_config(options, media.container.WavConfig { force_extensible: extensible })
+    muxer.write_header(info) catch { x => fail unwritable(x) }
+    e.muxer.push(muxer)
+}
+
+/// The file with new metadata. Other chunks, such as Dolby's, are kept.
+pub fn Export.start_adm(mut e: Export) needs { media.io.Sink } fails { AdmError } {
+    let file = e.session.file
+    let edited = false
+    for i in 0..e.session.edits.len() { edited = edited || (e.session.scene.items[i].is_movable() && !e.session.edits[i].is_empty()) }
+    let own = file.demuxer.info()
+    let info = media.container.Info.new(own.format, own.format_name, own.mime_type)
+    info.streams = own.streams.clone()
+    info.side_data = own.side_data.clone()
+    if edited || e.session.scene.adm.tracks.is_empty() {
+        let chna: Vec<u8> = []
+        if file.chunk("chna") is .Some(given) { chna = given.to_vec() }
+        let chunks = e.session.scene.edited_adm(e.session.edits, chna, AudioFormat { sample_rate: file.sample_rate, bits: file.bits(), length: file.length })?
+        let kept: Vec<media.core.SideData> = [
+            media.core.SideData { kind: .Opaque, tag: media.container.WAV_SIDE_DATA_TAG_CHNA.clone(), data: chunks.chna.clone() }
+            media.core.SideData { kind: .AdmXml, tag: media.container.WAV_SIDE_DATA_TAG_AXML.clone(), data: chunks.axml.clone() }
+        ]
+        for part in info.side_data {
+            if part.tag != media.container.WAV_SIDE_DATA_TAG_CHNA && part.tag != media.container.WAV_SIDE_DATA_TAG_AXML { kept.push(part.clone()) }
+        }
+        info.side_data = kept
+    }
+    // The header is 12 bytes and the ds64 chunk 36
+    e.format_at = 48
+    for part in info.side_data {
+        if part.tag == media.container.WAV_SIDE_DATA_TAG_BEXT { e.format_at += 8 + part.data.len() + part.data.len() % 2 }
+    }
+    e.open_wave(info, false)?
+    e.data_at = media.io.Sink.seek(media.io.SeekFrom.Current(0)) catch { x => fail unwritable(x) }
+}
+
+/// blood-media describes more than two channels in the extensible form of the format chunk, which ADM tools do not
+/// expect. Make it the plain form, with a JUNK chunk in the place of the rest.
+pub fn Export.write_plain_format(mut e: Export) needs { media.io.Sink } fails { AdmError } {
+    let file = e.session.file
+    let frame = file.width * file.channels
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(std.bytes.of_str("fmt "))
+    out.push_u32_le(16)
+    out.push_u16_le(if file.is_float() { 3 } else { 1 })
+    out.push_u16_le(file.channels.to_u16())
+    out.push_u32_le(file.sample_rate.to_u32())
+    out.push_u32_le((file.sample_rate * frame).to_u32())
+    out.push_u16_le(frame.to_u16())
+    out.push_u16_le(file.bits().to_u16())
+    out.push_bytes(std.bytes.of_str("JUNK"))
+    out.push_u32_le(16)
+    out.push_bytes([0u8; 16])
+    write_at(e.format_at, out)?
+}
+
+priv fn write_at(at: u64, data: std.bytes.Bytes) needs { media.io.Sink } fails { AdmError } {
+    let _ = media.io.Sink.seek(media.io.SeekFrom.Start(at)) catch { x => fail unwritable(x) }
+    media.io.Sink.write_all(data.view_of()) catch { x => fail unwritable(x) }
+}
+
+/// Players that know RIFF and RF64 may not know BW64, which only a file of 4 GB and more needs. Make a smaller one a
+/// plain RIFF file, with a JUNK chunk in the place of the 64-bit sizes.
+pub fn Export.write_plain_sizes(mut e: Export) needs { media.io.Sink } fails { AdmError } {
+    let size = media.io.Sink.seek(media.io.SeekFrom.End(0)) catch { x => fail unwritable(x) }
+    if size > 0xffff_ffff { return }
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(std.bytes.of_str("RIFF"))
+    head.push_u32_le((size - 8).to_u32())
+    head.push_bytes(std.bytes.of_str("WAVEJUNK"))
+    head.push_u32_le(28)
+    head.push_bytes([0u8; 28])
+    write_at(0, head)?
+    let data = std.bytes.Bytes.new()
+    data.push_u32_le((e.written * e.session.file.width * e.session.file.channels).to_u32())
+    write_at(e.data_at - 4, data)?
+}
+
+/// Write the next part. Answers false when the file is complete.
+pub fn Export.step(mut e: Export) -> bool needs { media.io.Source, media.io.Sink } fails { AdmError } {
+    if e.finished { return false }
+    let more = if e.format is .Adm { e.copy_block()? } else { e.render_part()? }
+    if more { return true }
+    e.finished = true
+    if e.format is .Flac {
+        e.write_flac(true)?
+        e.write_flac_header()?
+        media.io.Sink.flush() catch { x => fail unwritable(x) }
+    } else {
+        e.muxer[0].write_trailer() catch { x => fail unwritable(x) }
+        if e.format is .Adm {
+            // Two channels of 16 bits get the plain form already
+            if e.session.file.channels > 2 || e.session.file.bits() > 16 { e.write_plain_format()? }
+            e.write_plain_sizes()?
+            let _ = media.io.Sink.seek(media.io.SeekFrom.End(0)) catch { x => fail unwritable(x) }
+            media.io.Sink.flush() catch { x => fail unwritable(x) }
+        }
+    }
+    false
+}
+
+/// How much is done, from 0 to 1.
+pub fn Export.progress(e: Export) -> f64 { if e.session.file.length == 0 { 1.0 } else { e.written.to_f64() / e.session.file.length.to_f64() } }
+
+pub fn Export.copy_block(mut e: Export) -> bool needs { media.io.Source, media.io.Sink } fails { AdmError } {
+    let .Some(packet) = e.session.file.next_packet()? else { return false }
+    e.muxer[0].write_packet(packet) catch { x => fail unwritable(x) }
+    e.written += packet.data.len() / (e.session.file.width * e.session.file.channels)
+    true
+}
+
+pub fn Export.render_part(mut e: Export) -> bool needs { media.io.Source, media.io.Sink } fails { AdmError } {
+    let channels = e.session.channels()
+    let got = e.session.read(mut e.block)?
+    if got == 0 { return false }
+    e.written += got
+    for x in e.block { e.peak = e.peak.max(x.abs()) }
+    for meter in mut e.meter {
+        let planes: Vec<Vec<f64>> = []
+        for c in 0..channels {
+            let plane: Vec<f64> = Vec.with_capacity(got)
+            for i in 0..got { plane.push(e.block[i * channels + c].to_f64()) }
+            planes.push(plane)
+        }
+        meter.process(planes) catch { x => fail unwritable(x) }
+    }
+    if e.format is .Flac {
+        for i in 0..got {
+            for c in 0..channels { e.flac_queue[c].push(e.quantized(e.block[i * channels + c])) }
+        }
+        e.write_flac(false)?
+        return true
+    }
+    let bytes = std.bytes.Bytes.with_capacity(got * channels * 4)
+    for i in 0..got * channels {
+        if e.format is .Wave24 {
+            bytes.push_u24_le((e.quantized(e.block[i]) & 0xff_ffff).to_u32())
+        } else {
+            bytes.push_u32_le(std.f32.to_bits(e.block[i]))
+        }
+    }
+    let rate = e.session.file.sample_rate.to_i64()
+    let timing = media.core.Timestamp { pts: .Some((e.written - got).to_i64()), dts: .Some((e.written - got).to_i64()), duration: .Some(got.to_i64()), time_base: media.core.Rational { num: 1, den: rate } }
+    e.muxer[0].write_packet(media.core.Packet { stream_index: 0, timing, keyframe: true, data: std.bytes.Bytes.into_vec(bytes), side_data: [] }) catch { x => fail unwritable(x) }
+    true
+}
+
+/// A sample as a 24-bit integer, at the scale files are read with.
+pub fn Export.quantized(mut e: Export, x: f32) -> i32 {
+    let scaled = (x.to_f64() * 8388608.0).round()
+    if scaled > 8388607.0 || scaled < -8388608.0 { e.clipped += 1 }
+    scaled.clamp(-8388608.0, 8388607.0).to_i32()
+}
+
+/// Write the FLAC blocks that are full, or all that is left.
+pub fn Export.write_flac(mut e: Export, rest: bool) needs { media.io.Sink } fails { AdmError } {
+    while e.flac_queue[0].len() >= FLAC_BLOCK || (rest && !e.flac_queue[0].is_empty()) {
+        let count = std.num.min(e.flac_queue[0].len(), FLAC_BLOCK)
+        let planes: Vec<Vec<i32>> = []
+        for queue in mut e.flac_queue {
+            planes.push(queue[0..count].to_vec())
+            let left = queue[count..].to_vec()
+            queue = left
+        }
+        let frame = e.flac[0].encode_samples(planes) catch { x => fail unwritable(x) }
+        media.io.Sink.write_all(frame) catch { x => fail unwritable(x) }
+    }
+}
+
+/// The start of a FLAC file. It is written again at the end, when the length and the checksum are known.
+pub fn Export.write_flac_header(mut e: Export) needs { media.io.Sink } fails { AdmError } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(std.bytes.of_str("fLaC"))
+    let stream_info = e.flac[0].extradata() catch { x => fail unwritable(x) }
+    out.push_u32_be(stream_info.len().to_u32())
+    out.push_bytes(stream_info)
+    // Which loudspeaker each channel is for, as FLAC itself only knows the usual layout of a channel count
+    let comment = "WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x${std.text.fmt_hex_u64(e.session.output.mask.to_u64(), 4)}"
+    let vendor = "ADM BW64 Player"
+    out.push_u32_be(0x8400_0000 | (vendor.len() + comment.len() + 12).to_u32())
+    out.push_u32_le(vendor.len().to_u32())
+    out.push_bytes(std.bytes.of_str(vendor))
+    out.push_u32_le(1)
+    out.push_u32_le(comment.len().to_u32())
+    out.push_bytes(std.bytes.of_str(comment))
+    let _ = media.io.Sink.seek(media.io.SeekFrom.Start(0)) catch { x => fail unwritable(x) }
+    media.io.Sink.write_all(out.view_of()) catch { x => fail unwritable(x) }
+    if e.finished { let _ = media.io.Sink.seek(media.io.SeekFrom.End(0)) catch { x => fail unwritable(x) } }
+}
+
+/// Integrated loudness in LUFS, when it was measured and the render is not silent.
+pub fn Export.loudness(e: Export) -> Option<f64> {
+    if e.meter.is_empty() { return .None }
+    let value = e.meter[0].integrated_lufs()
+    if value > -70.0 { .Some(value) } else { .None }
+}
+
+/// Highest true peak in dBTP.
+pub fn Export.true_peak(e: Export) -> Option<f64> { if e.meter.is_empty() { .None } else { .Some(e.meter[0].true_peak_dbtp_max()) } }

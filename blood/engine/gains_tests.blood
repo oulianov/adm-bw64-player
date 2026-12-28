@@ -1,0 +1,317 @@
+// The gain calculators against values from the reference renderer (libear and the EBU ADM Renderer), in the same fixture
+// files as the C# engine's tests.
+namespace ear
+
+priv const FIXTURES: str = "../tests/AdmBw64Player.Tests/Ear/Fixtures"
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read_text(path) catch { _ => fail Error.BadData }
+}
+
+priv fn fixture(name: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    std.json.Value.parse(read_file("$FIXTURES/$name.json")?) catch { _ => fail Error.BadData }
+}
+
+/// The value at an index of a list.
+priv fn nth(v: std.json.Value, i: u64) -> view std.json.Value from { v } fails { Error } {
+    let .Some(found) = v.at_view(i) else { fail Error.BadData }
+    found
+}
+
+priv fn num(v: std.json.Value, i: u64) -> f64 fails { Error } { need(nth(v, i)?.as_f64())? }
+
+priv fn near(actual: f64, expected: f64, tolerance: f64, what: str) needs { std.test.Asserts } {
+    if !((actual - expected).abs() <= tolerance) { std.test.fail_msg("$what: got $actual, expected $expected") }
+}
+
+/// One number that stands for all gains in the fixtures.
+priv fn digest(gains: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..gains.len() {
+        let turn = (i + 1).to_f64() * 0.6180339887
+        sum += (0.5 + turn - turn.floor()) * gains[i]
+    }
+    sum
+}
+
+/// Compare with a list of pairs of a channel and its gain; the other gains are 0.
+priv fn near_sparse(actual: [f64], expected: std.json.Value, what: str) needs { std.test.Asserts } fails { Error } {
+    let full: [f64; 48] = [0.0; 48]
+    let i: u64 = 0
+    while i < expected.len() {
+        full[num(expected, i)?.to_u64()] = num(expected, i + 1)?
+        i += 2
+    }
+    for c in 0..actual.len() { near(actual[c], full[c], 1e-6, "$what, channel $c") }
+}
+
+/// A layout by the name the fixtures give it: a BS.2051 one, or the one the BEAR pans over.
+priv fn test_layout(name: str) -> Layout fails { Error } {
+    if name == "9+10+3_extra_rear" {
+        let layout = (Layout.named("9+10+3") ?? Layout { name: "", speakers: [] }).without_lfe()
+        for side in 0..2 {
+            let position = Polar { azimuth: if side == 0 { 135.0 } else { -135.0 }, elevation: -30.0 }
+            layout.speakers.push(Speaker { name: if side == 0 { "B+135" } else { "B-135" }, position, nominal: position })
+        }
+        layout.name = name.clone()
+        return layout
+    }
+    let .Some(layout) = Layout.named(name) else { fail Error.BadData }
+    layout
+}
+
+priv const TESTED: [str; 11] = ["0+2+0", "0+5+0", "2+5+0", "4+5+0", "4+5+1", "3+7+0", "4+9+0", "9+10+3", "0+7+0", "4+7+0", "9+10+3_extra_rear"]
+
+test "points pan like the reference on every layout" {
+    provide { std.sys.Host } {
+        let data = fixture("gains_point_source")?
+        let positions = field(data, "positions")?
+        for name in TESTED {
+            let panner = Panner.new(test_layout(name)?.without_lfe())?
+            let expected = field(field(data, "layouts")?, name)?
+            let gains: Vec<f64> = Vec.filled(panner.outputs, 9.0)
+            for i in 0..positions.len() {
+                let at = nth(positions, i)?
+                assert panner.handle(direction(num(at, 0)?, num(at, 1)?), mut gains)
+                near(digest(gains), num(field(expected, "digests")?, i)?, 1e-6, "$name, position $i")
+            }
+            let full = field(expected, "full")?
+            for i in 0..full.len() {
+                let at = nth(full, i)?
+                // The distance of a point does not matter
+                assert panner.handle(direction(num(at, 0)?, num(at, 1)?).scaled(if i % 2 == 0 { 0.25 } else { 7.0 }), mut gains)
+                near_sparse(gains, nth(at, 2)?, "$name, full $i")?
+            }
+        }
+    }
+}
+
+test "facets worked out in advance pan like the convex hull" {
+    provide { std.sys.Host } {
+        let positions = field(fixture("gains_point_source")?, "positions")?.clone()
+        for name in TESTED {
+            if name == "0+2+0" || name == "9+10+3_extra_rear" { continue }
+            let layout = test_layout(name)?.without_lfe()
+            let known = Panner.new(layout)?
+            layout.name = "searched"
+            let searched = Panner.new(layout)?
+            let a: Vec<f64> = Vec.filled(known.outputs, 0.0)
+            let b: Vec<f64> = Vec.filled(known.outputs, 0.0)
+            for i in 0..positions.len() {
+                let to = direction(num(nth(positions, i)?, 0)?, num(nth(positions, i)?, 1)?)
+                assert known.handle(to, mut a) && searched.handle(to, mut b)
+                for c in 0..a.len() { near(b[c], a[c], 1e-6, "$name, position $i") }
+            }
+        }
+    }
+}
+
+test "objects get the direct and diffuse gains of the reference" {
+    provide { std.sys.Host } {
+        let data = fixture("gains_objects")?
+        let cases = field(data, "cases")?
+        for name in TESTED {
+            let .Some(expected) = field(data, "layouts")?.get_view(name) else { continue }
+            let layout = test_layout(name)?
+            let calculator = ObjectGains.new(layout)?
+            let direct: Vec<f64> = Vec.filled(layout.len(), 9.0)
+            let diffuse: Vec<f64> = Vec.filled(layout.len(), 9.0)
+            for i in 0..cases.len() {
+                let c = nth(cases, i)?
+                let metadata = ObjectMetadata {
+                    cartesian: num(c, 0)? != 0.0
+                    polar: Polar { azimuth: num(c, 1)?, elevation: num(c, 2)?, distance: num(c, 3)? }
+                    cube: Vec3.of(num(c, 1)?, num(c, 2)?, num(c, 3)?)
+                    width: num(c, 4)?, height: num(c, 5)?, depth: num(c, 6)?, gain: num(c, 7)?, diffuse: num(c, 8)?
+                }
+                calculator.calculate(metadata, mut direct, mut diffuse)?
+                let row = nth(expected, i)?
+                if nth(row, 0)?.as_f64() is .Some(sum) {
+                    near(digest(direct), sum, 1e-6, "$name, case $i direct")
+                    near(digest(diffuse), num(row, 1)?, 1e-6, "$name, case $i diffuse")
+                } else {
+                    for o in 0..direct.len() {
+                        near(direct[o], num(nth(row, 0)?, o)?, 1e-6, "$name, case $i direct $o")
+                        near(diffuse[o], num(nth(row, 1)?, o)?, 1e-6, "$name, case $i diffuse $o")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "objects never reach the LFE channels" {
+    let layout = test_layout("9+10+3")?
+    let direct: Vec<f64> = Vec.filled(layout.len(), 9.0)
+    let diffuse: Vec<f64> = Vec.filled(layout.len(), 9.0)
+    // At an LFE loudspeaker's position, big enough to reach every loudspeaker
+    let metadata = ObjectMetadata { polar: Polar { azimuth: 45.0, elevation: -30.0 }, width: 360.0, height: 360.0, diffuse: 0.5 }
+    ObjectGains.new(layout)?.calculate(metadata, mut direct, mut diffuse)?
+    for i in 0..layout.len() {
+        assert (direct[i] == 0.0) == layout.speakers[i].is_lfe
+        assert (diffuse[i] == 0.0) == layout.speakers[i].is_lfe
+    }
+}
+
+priv fn bed_case(c: std.json.Value) -> SpeakerMetadata fails { Error } {
+    let labels: Vec<str> = []
+    for i in 0..field(c, "l")?.len() { labels.push(nth(field(c, "l")?, i)?.as_str() ?? "") }
+    let m = SpeakerMetadata { labels }
+    if c.get_view("c") is .Some(p) {
+        m.position = SpeakerPosition { cartesian: true, a: num(p, 0)?, b: num(p, 1)?, c: num(p, 2)? }
+    } else {
+        let p = field(c, "pos")?
+        m.position = SpeakerPosition { a: num(p, 0)?, b: num(p, 1)?, c: num(p, 2)? }
+        if c.get_view("b") is .Some(b) {
+            m.position.a_bounds = Bounds { min: nth(b, 0)?.as_f64(), max: nth(b, 1)?.as_f64() }
+            m.position.b_bounds = Bounds { min: nth(b, 2)?.as_f64(), max: nth(b, 3)?.as_f64() }
+            m.position.c_bounds = Bounds { min: nth(b, 4)?.as_f64(), max: nth(b, 5)?.as_f64() }
+        }
+    }
+    if c.get_view("lp") is .Some(f) { m.low_pass = f.as_f64() }
+    if c.get_view("hp") is .Some(f) { m.high_pass = f.as_f64() }
+    if c.get_view("p") is .Some(pack) { m.pack = pack.as_str() }
+    m
+}
+
+test "bed channels go where the reference sends them on every layout" {
+    provide { std.sys.Host } {
+        let data = fixture("gains_direct_speakers")?
+        let cases = field(data, "cases")?
+        for name in TESTED {
+            if name == "9+10+3_extra_rear" { continue }
+            let layout = test_layout(name)?
+            let calculator = BedGains.new(layout)?
+            let gains: Vec<f64> = Vec.filled(layout.len(), 9.0)
+            for i in 0..cases.len() {
+                calculator.calculate(bed_case(nth(cases, i)?)?, mut gains)?
+                near_sparse(gains, nth(field(field(data, "layouts")?, name)?, i)?, "$name, case $i")?
+            }
+        }
+    }
+}
+
+test "ambisonics decode like the reference" {
+    provide { std.sys.Host } {
+        let data = fixture("gains_hoa")?
+        let cases = field(data, "cases")?
+        let design = hoa_design()?
+        let last = ""
+        let calculator: Option<HoaGains> = .None
+        for i in 0..cases.len() {
+            let c = nth(cases, i)?
+            let name = field(c, "layout")?.as_str() ?? ""
+            if name != last { calculator = .Some(HoaGains.new(test_layout(name)?, design)?) }
+            last = name.clone()
+            let orders: Vec<i64> = []
+            let degrees: Vec<i64> = []
+            for n in 0..field(c, "orders")?.len() {
+                orders.push(nth(field(c, "orders")?, n)?.as_i64() ?? 0)
+                degrees.push(nth(field(c, "degrees")?, n)?.as_i64() ?? 0)
+            }
+            let label = field(c, "normalization")?.as_str() ?? ""
+            let normalization = if label == "SN3D" { Normalization.Sn3d } else if label == "N3D" { Normalization.N3d } else { Normalization.FuMa }
+            let count = orders.len()
+            let .Some(gains) = calculator else { fail Error.BadData }
+            let matrix = gains.calculate(HoaMetadata { orders, degrees, normalization })?
+            let rows = field(c, "matrix")?
+            assert matrix.len() == rows.len() * count
+            for r in 0..rows.len() {
+                for n in 0..count { near(matrix[r * count + n], num(nth(rows, r)?, n)?, 1e-6, "$name case $i, loudspeaker $r, channel $n") }
+            }
+        }
+    }
+}
+
+priv fn hoa_design() -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    std.bytes.of_str(read_file("../src/AdmBw64Player.Core/Ear/Resources/Design_5200_100_random.dat")?)
+}
+
+test "positions convert between polar and Cartesian like the reference" {
+    provide { std.sys.Host } {
+        let data = fixture("gains_conversion")?
+        let rows = field(data, "cartToPolar")?
+        for i in 0..rows.len() {
+            let r = nth(rows, i)?
+            let p = Vec3.of(num(r, 0)?, num(r, 1)?, num(r, 2)?).cube_to_polar()
+            near(p.azimuth, num(r, 3)?, 1e-6, "azimuth $i")
+            near(p.elevation, num(r, 4)?, 1e-6, "elevation $i")
+            near(p.distance, num(r, 5)?, 1e-6, "distance $i")
+        }
+        rows = field(data, "polarToCart")?
+        for i in 0..rows.len() {
+            let r = nth(rows, i)?
+            let c = (Polar { azimuth: num(r, 0)?, elevation: num(r, 1)?, distance: num(r, 2)? }).to_cube()
+            near(c.x, num(r, 3)?, 1e-6, "x $i")
+            near(c.y, num(r, 4)?, 1e-6, "y $i")
+            near(c.z, num(r, 5)?, 1e-6, "z $i")
+        }
+        rows = field(data, "extentCartToPolar")?
+        for i in 0..rows.len() {
+            let r = nth(rows, i)?
+            let block = ObjectMetadata { cartesian: true, cube: Vec3.of(num(r, 0)?, num(r, 1)?, num(r, 2)?), width: num(r, 3)?, height: num(r, 4)?, depth: num(r, 5)?, gain: 0.5, diffuse: 0.25 }
+            let m = block.to_polar()
+            assert !m.cartesian && m.gain == 0.5 && m.diffuse == 0.25
+            let actual = [m.polar.azimuth, m.polar.elevation, m.polar.distance, m.width, m.height, m.depth]
+            for n in 0..6 { near(actual[n], num(r, 6 + n)?, 1e-6, "extent to polar $i, $n") }
+        }
+        rows = field(data, "extentPolarToCart")?
+        for i in 0..rows.len() {
+            let r = nth(rows, i)?
+            let block = ObjectMetadata { polar: Polar { azimuth: num(r, 0)?, elevation: num(r, 1)?, distance: num(r, 2)? }, width: num(r, 3)?, height: num(r, 4)?, depth: num(r, 5)? }
+            let m = block.to_cartesian()
+            assert m.cartesian
+            let actual = [m.cube.x, m.cube.y, m.cube.z, m.width, m.height, m.depth]
+            for n in 0..6 { near(actual[n], num(r, 6 + n)?, 1e-6, "extent to Cartesian $i, $n") }
+        }
+    }
+}
+
+test "decorrelation filters are those of the reference" {
+    provide { std.sys.Host } {
+        let data = fixture("gains_decorrelators")?
+        let basic = field(data, "basic")?
+        for i in 0..basic.len() {
+            let c = nth(basic, i)?
+            let size = (field(c, "size")?.as_i64() ?? 0).to_u64()
+            let taps = design_decorrelator((field(c, "id")?.as_i64() ?? 0).to_u32(), size)
+            near(filter_digest(taps), field(c, "digest")?.as_f64() ?? 0.0, 1e-8, "filter $i")
+            for n in 0..6 {
+                near(taps[n], num(field(c, "head")?, n)?, 1e-6, "filter $i, start $n")
+                near(taps[size - 6 + n], num(field(c, "tail")?, n)?, 1e-6, "filter $i, end $n")
+            }
+        }
+        for name in ["0+5+0", "4+7+0", "9+10+3"] {
+            let filters = layout_decorrelators(test_layout(name)?)
+            let expected = field(field(data, "layouts")?, name)?
+            assert filters.len() == expected.len()
+            for f in 0..filters.len() {
+                let taps: Vec<f64> = []
+                for t in filters[f] { taps.push(t.to_f64()) }
+                assert taps.len() == 512
+                near(filter_digest(taps), num(nth(expected, f)?, 0)?, 1e-6, "$name channel $f")
+            }
+        }
+    }
+}
+
+priv fn filter_digest(taps: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..taps.len() { sum += taps[i] * (0.1 * i.to_f64() + 1.0).sin() }
+    sum
+}
+
+test "sound fields rotate like the reference" {
+    provide { std.sys.Host } {
+        let cases = fixture("render_sh_rotation")?
+        for i in 0..cases.len() {
+            let q = field(nth(cases, i)?, "quaternion")?
+            let rotation = ShRotation.new(3)
+            rotation.set((Rotation { w: num(q, 0)?, x: num(q, 1)?, y: num(q, 2)?, z: num(q, 3)? }).normalized())
+            let expected = field(nth(cases, i)?, "matrix")?
+            for r in 0..16 {
+                for c in 0..16 { near(rotation.matrix[r * 16 + c], num(nth(expected, r)?, c)?, 1e-6, "case $i, row $r, column $c") }
+            }
+        }
+    }
+}

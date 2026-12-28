@@ -1,0 +1,114 @@
+// Port of the C# player's FilterFiles.cs: reads the filters of the Dodo and Apap render modes from files that are never
+// part of the repository. A mode is described by a JSON file, with its impulse responses in WAVE files next to it.
+namespace ear
+
+/// Which renderer makes the binaural output.
+@derive(Copy, Eq, Show)
+pub enum RenderMode { Bear, Dodo, Apap }
+
+/// Every mode, in the order they are listed in. A mode's number is its place here.
+pub const RENDER_MODES: [RenderMode; 3] = [RenderMode.Bear, RenderMode.Dodo, RenderMode.Apap]
+
+/// The mode's place in the list, as it is sent from one part of the player to another.
+pub fn RenderMode.number(m: RenderMode) -> f64 {
+    match m {
+        .Bear => 0.0,
+        .Dodo => 1.0,
+        .Apap => 2.0,
+    }
+}
+
+/// What a mode is called, which says that the Dodo and Apap modes are not those renderers themselves.
+pub fn RenderMode.name(m: RenderMode) -> str {
+    match m {
+        .Bear => "BEAR",
+        .Dodo => "Dodo (approximate)",
+        .Apap => "Apap (approximate)",
+    }
+}
+
+/// A file of the filter folder.
+pub struct FilterFile {
+    pub name: str
+    pub contents: Vec<u8>
+}
+
+/// The files the Dodo and Apap modes are read from: the first is the Dodo mode's, the others are the Apap mode's.
+pub const FILTER_FILES: [str; 5] = ["dodo.json", "apap.json", "apap-head.wav", "apap-early.wav", "apap-late.wav"]
+
+/// Whether the data has what a mode needs.
+pub fn EngineData.has(d: EngineData, mode: RenderMode) -> bool {
+    match mode {
+        .Bear => !d.bear.is_empty(),
+        .Dodo => filter_file(d.filters, "dodo.json") is .Some(_),
+        .Apap => {
+            for name in FILTER_FILES { if name != "dodo.json" && filter_file(d.filters, name) is .None { return false } }
+            true
+        },
+    }
+}
+
+/// The modes the data has what is needed for.
+pub fn EngineData.modes(d: EngineData) -> Vec<RenderMode> {
+    let modes: Vec<RenderMode> = []
+    for mode in RENDER_MODES { if d.has(mode) { modes.push(mode) } }
+    modes
+}
+
+/// What a render to an output is called.
+pub fn Output.title(o: Output, mode: RenderMode) -> str {
+    match mode {
+        .Dodo if o.binaural => "${o.name} Dodo",
+        .Apap if o.binaural => "${o.name} Apap",
+        _ => o.name.clone(),
+    }
+}
+
+/// The contents of one of the files.
+priv fn filter_file(files: Vec<FilterFile>, name: str) -> Option<[u8]> from { files } {
+    for i in 0..files.len() {
+        if files[i].name == name { return .Some(files[i].contents.view_of()) }
+    }
+    .None
+}
+
+/// A list of lists of the same length, one after the other. Fails unless there are `rows` of `columns`.
+priv fn flattened(table: Vec<Vec<f32>>, rows: u64, columns: u64) -> Vec<f32> fails { Error } {
+    if table.len() != rows { fail Error.BadData }
+    let flat: Vec<f32> = Vec.with_capacity(rows * columns)
+    for row in table {
+        if row.len() != columns { fail Error.BadData }
+        for x in row { flat.push(x) }
+    }
+    flat
+}
+
+/// The samples of a WAVE file of 32-bit float samples, of two channels one after the other. Fails unless it has this rate
+/// and length.
+priv fn read_stereo_wave(files: Vec<FilterFile>, name: str, sample_rate: u64, frames: u64) -> Vec<f32> fails { Error } {
+    let .Some(bytes) = filter_file(files, name) else { fail Error.BadData }
+    if bytes.len() < 12 || !bytes[0..4].starts_with(['R', 'I', 'F', 'F']) || !bytes[8..12].starts_with(['W', 'A', 'V', 'E']) { fail Error.BadData }
+    let right_format = false
+    let at: u64 = 12
+    while at + 8 <= bytes.len() {
+        let size = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        let start = at + 8
+        if start + size > bytes.len() { break }
+        if bytes[at..at + 4].starts_with(['f', 'm', 't', ' ']) && size >= 16 {
+            // IEEE float, or the extensible form of it
+            let tag = std.bytes.load_u16_le(bytes, start)
+            if tag == 0xfffe && size >= 26 { tag = std.bytes.load_u16_le(bytes, start + 24) }
+            right_format = tag == 3 && std.bytes.load_u16_le(bytes, start + 2) == 2 && std.bytes.load_u32_le(bytes, start + 4).to_u64() == sample_rate && std.bytes.load_u16_le(bytes, start + 14) == 32
+            if !right_format { fail Error.BadData }
+        } else if bytes[at..at + 4].starts_with(['d', 'a', 't', 'a']) && right_format {
+            if size != frames * 8 { fail Error.BadData }
+            let samples: Vec<f32> = Vec.with_capacity(frames * 2)
+            for channel in 0..2u64 {
+                for frame in 0..frames { samples.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, start + (frame * 2 + channel) * 4))) }
+            }
+            return samples
+        }
+        at = start + size + size % 2
+    }
+    fail Error.BadData
+}

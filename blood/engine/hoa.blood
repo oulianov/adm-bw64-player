@@ -1,0 +1,273 @@
+// Port of libear src/hoa/gain_calculator_hoa.cpp and hoa.cpp, and of sh_rotation.cpp of visr_bear.
+namespace ear
+
+/// Calculates the matrix that decodes HOA (ambisonics) channels to the loudspeakers of a layout with the AllRAD method:
+/// the sound field is decoded to many points all around, each of which is then panned.
+pub struct HoaGains {
+    priv is_lfe: Vec<bool>
+    priv speakers: u64
+    /// Azimuth and elevation of each point around the listener, in radians
+    priv azimuths: Vec<f64>
+    priv elevations: Vec<f64>
+    /// Gain of point p for loudspeaker s at [s * points + p]
+    priv point_gains: Vec<f64>
+}
+
+/// Make a calculator for a layout, which may have LFE channels; their gains are always 0. The design is the text of
+/// Design_5200_100_random.dat: the angles of 5200 points spread evenly over the sphere.
+pub fn HoaGains.new(layout: Layout, design: [u8]) -> HoaGains fails { Error } {
+    let is_lfe: Vec<bool> = []
+    for s in layout.speakers { is_lfe.push(s.is_lfe) }
+    let panner = Panner.new(layout.without_lfe())?
+    let points: Vec<Vec3> = []
+    let phi: Option<f64> = .None
+    let from: u64 = 0
+    for i in 0..design.len() + 1 {
+        if i < design.len() && design[i] > ' ' { continue }
+        if i > from {
+            let value = std.num.parse_f64_bytes(design[from..i]) catch { std.Malformed => fail Error.BadData }
+            if phi is .Some(a) {
+                points.push(Vec3.of(value.sin() * a.cos(), value.sin() * a.sin(), value.cos()))
+                phi = .None
+            } else {
+                phi = .Some(value)
+            }
+        }
+        from = i + 1
+    }
+    if points.is_empty() { fail Error.BadData }
+
+    let n = points.len()
+    let azimuths: Vec<f64> = []
+    let elevations: Vec<f64> = []
+    let point_gains: Vec<f64> = Vec.filled(panner.outputs * n, 0.0)
+    for p in 0..n {
+        let point = points[p]
+        azimuths.push(0.0 - point.x.atan2(point.y))
+        elevations.push(point.z.atan2((point.x * point.x + point.y * point.y).sqrt()))
+        let gains: [f64; 48] = [0.0; 48]
+        if !panner.handle(point, mut gains) { fail Error.Unpannable }
+        for s in 0..panner.outputs { point_gains[s * n + p] = gains[s] }
+    }
+    HoaGains { is_lfe, speakers: panner.outputs, azimuths, elevations, point_gains }
+}
+
+priv fn factorial(n: i64) -> f64 {
+    let result: f64 = 1.0
+    for i in 2..n + 1 { result *= i.to_f64() }
+    result
+}
+
+/// The factor of a HOA normalisation of BS.2076 for order n and the magnitude of degree m, or None when it is not
+/// defined.
+pub fn Normalization.factor(norm: Normalization, n: i64, m: i64) -> Option<f64> {
+    match norm {
+        .N3d => .Some(((2.0 * n.to_f64() + 1.0) * factorial(n - m) / factorial(n + m)).sqrt()),
+        .Sn3d => .Some((factorial(n - m) / factorial(n + m)).sqrt()),
+        .FuMa => {
+            let .Some(scale) = fuma_scale(n, m) else { return .None }
+            .Some((factorial(n - m) / factorial(n + m)).sqrt() * scale)
+        },
+    }
+}
+
+priv fn fuma_scale(n: i64, m: i64) -> Option<f64> {
+    match n * 10 + m {
+        0 => .Some(1.0 / (2.0f64).sqrt()),
+        10 | 11 | 20 | 30 => .Some(1.0),
+        21 | 22 => .Some(2.0 / (3.0f64).sqrt()),
+        31 => .Some((45.0f64 / 32.0).sqrt()),
+        32 => .Some(3.0 / (5.0f64).sqrt()),
+        33 => .Some((8.0f64 / 5.0).sqrt()),
+        _ => .None,
+    }
+}
+
+/// What to multiply a HOA channel of this order and degree by to make it SN3D, the normalisation the BEAR decodes.
+pub fn Normalization.to_sn3d(norm: Normalization, order: i64, degree: i64) -> Option<f64> {
+    match norm {
+        .Sn3d => .Some(1.0),
+        .N3d => .Some(1.0 / (2.0 * order.to_f64() + 1.0).sqrt()),
+        .FuMa => {
+            let .Some(scale) = fuma_scale(order, degree.abs()) else { return .None }
+            .Some(1.0 / scale)
+        },
+    }
+}
+
+/// The associated Legendre function of order n and degree m, without the Condon-Shortley phase.
+priv fn legendre(n: i64, m: i64, x: f64) -> f64 {
+    // Start from degree m of order m, then go up in order
+    let current = (1.0 - x * x).pow(m.to_f64() / 2.0)
+    for i in 1..m + 1 { current *= (2 * i - 1).to_f64() }
+    let previous: f64 = 0.0
+    for order in m + 1..n + 1 {
+        let next = ((2 * order - 1).to_f64() * x * current - (order + m - 1).to_f64() * previous) / (order - m).to_f64()
+        previous = current
+        current = next
+    }
+    current
+}
+
+/// The N3D spherical harmonic of order n and degree m in a direction given in radians.
+priv fn spherical_harmonic(n: i64, m: i64, azimuth: f64, elevation: f64) -> f64 {
+    let around = m.to_f64() * azimuth
+    let scale = if m > 0 { (2.0f64).sqrt() * around.cos() } else if m < 0 { 0.0 - (2.0f64).sqrt() * around.sin() } else { 1.0 }
+    (Normalization.N3d.factor(n, m.abs()) ?? 1.0) * legendre(n, m.abs(), elevation.sin()) * scale
+}
+
+/// The decoding matrix of a group of HOA channels: the gain of HOA channel c for layout channel i at
+/// [i * channels + c].
+pub fn HoaGains.calculate(g: HoaGains, metadata: HoaMetadata) -> Vec<f64> fails { Error } {
+    let channels = metadata.orders.len()
+    if channels != metadata.degrees.len() { fail Error.UnsupportedMetadata }
+    for c in 0..channels {
+        if metadata.orders[c] < 0 || metadata.degrees[c].abs() > metadata.orders[c] { fail Error.UnsupportedMetadata }
+    }
+
+    // The decoder to the points is the transpose of the harmonics at the points; panning each point to the loudspeakers
+    // gives the decoder to the loudspeakers
+    let points = g.azimuths.len()
+    let harmonics: Vec<f64> = Vec.filled(channels * points, 0.0)
+    for c in 0..channels {
+        for p in 0..points {
+            harmonics[c * points + p] = spherical_harmonic(metadata.orders[c], metadata.degrees[c], g.azimuths[p], g.elevations[p])
+        }
+    }
+    let decoder: Vec<f64> = Vec.filled(g.speakers * channels, 0.0)
+    for s in 0..g.speakers {
+        for c in 0..channels {
+            let sum: f64 = 0.0
+            for p in 0..points { sum += g.point_gains[s * points + p] * harmonics[c * points + p] }
+            decoder[s * channels + c] = sum / points.to_f64()
+        }
+    }
+
+    // Scale it so that sounds from the points come out with a mean power of 1
+    let power: f64 = 0.0
+    for s in 0..g.speakers {
+        for p in 0..points {
+            let output: f64 = 0.0
+            for c in 0..channels { output += decoder[s * channels + c] * harmonics[c * points + p] }
+            power += output * output
+        }
+    }
+    let scale = points.to_f64().sqrt() / power.sqrt()
+
+    // The decoder is for N3D input; scale each channel from the normalisation it is in
+    let result: Vec<f64> = Vec.filled(g.is_lfe.len() * channels, 0.0)
+    for c in 0..channels {
+        let n = metadata.orders[c]
+        let m = metadata.degrees[c].abs()
+        let .Some(norm) = metadata.normalization.factor(n, m) else { fail Error.UnsupportedMetadata }
+        let channel_scale = scale * (Normalization.N3d.factor(n, m) ?? 1.0) / norm
+        let s: u64 = 0
+        for i in 0..g.is_lfe.len() {
+            if g.is_lfe[i] { continue }
+            result[i * channels + c] = decoder[s * channels + c] * channel_scale
+            s += 1
+        }
+    }
+    result
+}
+
+/// Rotation of an ambisonics sound field, as a matrix to apply to its channels in ACN order, computed by the recursion
+/// of Ivanic and Ruedenberg (Rotation Matrices for Real Spherical Harmonics, 1996).
+pub struct ShRotation {
+    /// The matrix for the last orientation: [rotated channel * channels + channel].
+    pub matrix: Vec<f64>
+    pub channels: u64
+    priv order: i64
+    priv first: [f64; 9]
+    // The block of the previous order during the recursion, `size` wide
+    priv lower: Vec<f64>
+    priv size: u64
+}
+
+pub fn ShRotation.new(order: u64) -> ShRotation {
+    let channels = (order + 1) * (order + 1)
+    let size = 2 * order + 1
+    let r = ShRotation {
+        matrix: Vec.filled(channels * channels, 0.0), channels, order: order.to_i64(), first: [0.0; 9]
+        lower: Vec.filled(size * size, 0.0), size
+    }
+    r.set(NO_ROTATION)
+    r
+}
+
+/// Compute the matrix that turns the sound field as a listener with this orientation hears it.
+pub fn ShRotation.set(mut r: ShRotation, q: Rotation) {
+    // The transposed rotation matrix of the quaternion, in ADM axes. ADM axes are x right, y front, z up; HOA axes are x
+    // front, y left, z up, and first-order ACN channels are in the order y, z, x.
+    r.first[0] = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+    r.first[1] = 0.0 - 2.0 * (q.x * q.z + q.y * q.w)
+    r.first[2] = 0.0 - 2.0 * (q.x * q.y - q.z * q.w)
+    r.first[3] = 0.0 - 2.0 * (q.x * q.z - q.y * q.w)
+    r.first[4] = 1.0 - 2.0 * (q.x * q.x + q.y * q.y)
+    r.first[5] = 2.0 * (q.y * q.z + q.x * q.w)
+    r.first[6] = 0.0 - 2.0 * (q.x * q.y + q.z * q.w)
+    r.first[7] = 2.0 * (q.y * q.z - q.x * q.w)
+    r.first[8] = 1.0 - 2.0 * (q.x * q.x + q.z * q.z)
+
+    for i in 0..r.matrix.len() { r.matrix[i] = 0.0 }
+    r.matrix[0] = 1.0
+    for i in 0..3 {
+        for j in 0..3 {
+            r.matrix[(1 + i) * r.channels + 1 + j] = r.first[i * 3 + j]
+            r.lower[i * r.size + j] = r.first[i * 3 + j]
+        }
+    }
+
+    let current: Vec<f64> = Vec.filled(r.size * r.size, 0.0)
+    for l in 2..r.order + 1 {
+        for m in 0 - l..l + 1 {
+            for n in 0 - l..l + 1 {
+                // Table I of the paper
+                let d: f64 = if m == 0 { 1.0 } else { 0.0 }
+                let denominator = if n.abs() == l { 2 * l * (2 * l - 1) } else { l * l - n * n }.to_f64()
+                let along = (l + m.abs()).to_f64()
+                let across = (l - m.abs()).to_f64()
+                let u = ((l * l - m * m).to_f64() / denominator).sqrt()
+                let v = ((1.0 + d) * (along - 1.0) * along / denominator).sqrt() * (1.0 - 2.0 * d) * 0.5
+                let w = ((across - 1.0) * across / denominator).sqrt() * (1.0 - d) * -0.5
+                if u != 0.0 { u *= r.term_p(0, l, m, n) }
+                if v != 0.0 { v *= r.term_v(l, m, n) }
+                if w != 0.0 { w *= r.term_w(l, m, n) }
+                current[(m + l).to_u64() * r.size + (n + l).to_u64()] = u + v + w
+            }
+        }
+        let width = (2 * l + 1).to_u64()
+        let at = (l * l).to_u64()
+        for i in 0..width {
+            for j in 0..width {
+                r.matrix[(at + i) * r.channels + at + j] = current[i * r.size + j]
+                r.lower[i * r.size + j] = current[i * r.size + j]
+            }
+        }
+    }
+    // Tiny values are noise of the computation
+    for i in 0..r.matrix.len() {
+        if r.matrix[i].abs() < 1e-5 { r.matrix[i] = 0.0 }
+    }
+}
+
+// The terms P, V and W of table II of the paper (U is P with i = 0)
+pub fn ShRotation.term_p(r: ShRotation, i: i64, l: i64, mu: i64, m: i64) -> f64 {
+    let row = (i + 1).to_u64() * 3
+    let at = (mu + l - 1).to_u64() * r.size
+    let end = (2 * l - 2).to_u64()
+    if m == 0 - l { return r.first[row + 2] * r.lower[at] + r.first[row] * r.lower[at + end] }
+    if m == l { return r.first[row + 2] * r.lower[at + end] - r.first[row] * r.lower[at] }
+    r.first[row + 1] * r.lower[at + (m + l - 1).to_u64()]
+}
+
+pub fn ShRotation.term_v(r: ShRotation, l: i64, m: i64, n: i64) -> f64 {
+    if m == 0 { return r.term_p(1, l, 1, n) + r.term_p(-1, l, -1, n) }
+    let d: f64 = if m.abs() == 1 { 1.0 } else { 0.0 }
+    if m > 0 { return r.term_p(1, l, m - 1, n) * (1.0 + d).sqrt() - (if d == 1.0 { 0.0 } else { r.term_p(-1, l, 1 - m, n) }) }
+    (if d == 1.0 { 0.0 } else { r.term_p(1, l, m + 1, n) }) + r.term_p(-1, l, 0 - m - 1, n) * (1.0 + d).sqrt()
+}
+
+pub fn ShRotation.term_w(r: ShRotation, l: i64, m: i64, n: i64) -> f64 {
+    if m > 0 { r.term_p(1, l, m + 1, n) + r.term_p(-1, l, 0 - m - 1, n) } else { r.term_p(1, l, m - 1, n) - r.term_p(-1, l, 1 - m, n) }
+}

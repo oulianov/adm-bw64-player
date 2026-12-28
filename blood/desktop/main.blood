@@ -1,0 +1,296 @@
+/// The window of the player: adm-player [file.wav] [--play] [--silent] [--picture file.png]
+/// `--silent` starts with the volume at zero, and `--picture` writes what the window shows after 5 seconds and closes it.
+namespace desktop
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, System, ui.desktop.DesktopSys } {
+        provide { ui.desktop.Host.Live, Speaker.Live } { run() }
+    }
+}
+
+/// The files that come with the player are next to it, where the system's packages put them, or in ADM_PLAYER_DATA.
+priv fn read_data(name: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, System } {
+    let own: Vec<u8> = Vec.filled(4096, 0)
+    let length = System.own_path(mut own)
+    let path = std.text.from_utf8_lossy(own[0..length])
+    let folder = path[0..path.len() - name_of(path).len()].clone()
+    let places: Vec<str> = []
+    if std.sys.Env.var("ADM_PLAYER_DATA") is .Some(named) { places.push(named) }
+    for place in ["${folder}data", "$folder../Resources/data", "$folder../share/adm-player/data"] { places.push(place.clone()) }
+    for place in places {
+        let data = std.sys.Fs.read("$place/$name") catch { _ => continue }
+        return data
+    }
+    []
+}
+
+/// The filters of the Dodo and Apap render modes, which do not come with the player: those in ADM_PLAYER_FILTERS, or else
+/// in local/filters of the checkout the player is in.
+priv fn read_filters() -> Vec<ear.FilterFile> needs { std.sys.Fs, std.sys.Env, System } {
+    let places: Vec<str> = []
+    if std.sys.Env.var("ADM_PLAYER_FILTERS") is .Some(named) { places.push(named) }
+    let own: Vec<u8> = Vec.filled(4096, 0)
+    let length = System.own_path(mut own)
+    let folder = std.text.from_utf8_lossy(own[0..length])
+    while folder.len() > name_of(folder).len() {
+        folder = folder[0..folder.len() - name_of(folder).len() - 1].clone()
+        places.push("$folder/local/filters")
+    }
+    for place in places {
+        let files: Vec<ear.FilterFile> = []
+        for name in ear.FILTER_FILES {
+            let contents = std.sys.Fs.read("$place/$name") catch { _ => continue }
+            files.push(ear.FilterFile { name: name.clone(), contents })
+        }
+        if !files.is_empty() { return files }
+    }
+    []
+}
+
+/// What the window keeps besides the model.
+priv struct App {
+    model: player.Model
+    choice: Choice = Choice.Demo
+    edits: Vec<(u64, ear.Edit)> = []
+    /// The sample the device plays next that is shown already.
+    position: u64 = 0
+    levels: Vec<f32> = []
+    /// Whether nothing changes until the listener does something.
+    rests: bool = false
+}
+
+/// The room is printed anew 60 times a second at most, in nanoseconds.
+priv const PRINT_EVERY: u64 = 15_500_000
+/// How long the window sleeps while nothing changes.
+priv const REST_MS: u64 = 40
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, Speaker, System } {
+    let data = ear.EngineData {
+        common_definitions: read_data("2094_common_definitions.xml"), design: read_data("Design_5200_100_random.dat"), bear: read_data("default_small.tf")
+        filters: read_filters()
+    }
+    if data.common_definitions.is_empty() || data.design.is_empty() {
+        std.sys.Stdio.eprintln("The files that come with the player are missing. ADM_PLAYER_DATA can name their folder.")
+        return 1
+    }
+    let first = Choice.Demo
+    let plays = false
+    let silent = false
+    let picture = ""
+    for a in std.os.args() {
+        match a {
+            "--play" => plays = true,
+            "--silent" => silent = true,
+            _ => if picture == "?" { picture = a.clone() } else if a == "--picture" { picture = "?" } else { first = Choice.File { path: a.clone() } },
+        }
+    }
+    let orders = std.sync.Channel.new<Order>(0)
+    let news = std.sync.Shared.new_mutex<News>(News {})
+    let jobs = std.sync.Channel.new<Job>(0)
+    let progress = std.sync.Shared.new_mutex<player.Writing>(player.Writing.No)
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let result: u8 = 0
+    scope {
+        let rendering = fork { render_loop(data, orders, news) }
+        let writing = fork { write_loop(data, jobs, progress, stop) }
+        let _ = orders.send(Order.Open { choice: first })
+        let app = App { model: player.Model.new(true) }
+        app.model.modes = data.modes()
+        if silent { app.model.handle(.Volume { gain: 0.0 }) }
+        let window = ui.app.Runner.open<u8, player.Msg>()
+        let last = std.sys.Clock.now()
+        let opened_at = last
+        let drawn = false
+        let started = !plays
+        let print = Print {}
+        let printed: u64 = 0
+        window.set_idle_wait_ms(REST_MS)
+        loop {
+            let size = window.window(0)
+            if size is .Some(info) { app.model.resize(info.w.to_f64(), info.h.to_f64()) }
+            let now = std.sys.Clock.now()
+            let told = app.hear(news, data, orders, ((now - last).to_f64() / 1e9).min(0.1))
+            last = now
+            app.model.writing = std.sync.Shared.with_mutex(progress) { mut p => p.clone() }
+            if !started && !app.model.scene.is_empty() {
+                started = true
+                app.model.handle(.PlayOrPause)
+            }
+            for command in app.model.take_commands() { app.obey(command, orders, jobs, stop) }
+            if picture != "" && now - opened_at > 5_000_000_000 {
+                window.with_window(0) { mut w => drawn = w.screenshot(picture) }
+                break
+            }
+            if size is .Some(info) && now - printed > PRINT_EVERY {
+                printed = now
+                let changed = print.draw(app.model, info.w.to_f64(), info.h.to_f64(), info.scale.to_f64())
+                if changed { window.with_window(0) { mut w => app.model.picture = w.replace_image(app.model.picture, print.pixels, print.wide, print.tall) } }
+                app.rests = !changed && !told && !app.model.playing && app.model.writing is .No
+            }
+            if !app.rests { window.invalidate_all() }
+            if !window.next(mut app, shell, draw, update) { break }
+        }
+        if picture != "" && !drawn {
+            std.sys.Stdio.eprintln("$picture could not be written.")
+            result = 1
+        }
+        window.close()
+        std.sync.Shared.with(stop) { s => s.store(true, .Release) }
+        std.sync.Channel.close(jobs)
+        let _ = orders.send(Order.Quit)
+        std.tasks.Task.join_ok(move rendering)
+        std.tasks.Task.join_ok(move writing)
+    }
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move jobs)
+    std.sync.Shared.release_mutex(move news)
+    std.sync.Shared.release_mutex(move progress)
+    std.sync.Shared.release_atomic(move stop)
+    result
+}
+
+priv fn shell(a: App, mut sh: ui.app.Shell<u8, player.Msg>) {
+    let title = if a.model.scene.is_empty() { "ADM BW64 Player" } else { a.model.info.name.clone() }
+    sh.window_with(0, title, ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1280.0, h: 820.0 }, min: .Some(ui.app.Size { w: 420.0, h: 480.0 }) } })
+    if !a.rests { sh.frame() }
+}
+
+priv fn draw(_id: u8, a: App, mut v: ui.View<player.Msg>) { player.draw(a.model, mut v) }
+
+priv fn update(mut a: App, move msg: player.Msg, mut _cmds: ui.Cmds<player.Msg>) { a.model.handle(msg) }
+
+/// Take in what the render thread did, and what the device plays by now. Whether it had something to tell.
+priv fn App.hear(mut a: App, news: std.sync.Shared<std.sync.Mutex<News>>, data: ear.EngineData, orders: std.sync.Channel<Order>, elapsed: f64) -> bool needs { Speaker } {
+    let played = Speaker.played()
+    let opened: Vec<Opened> = []
+    let notices: Vec<str> = []
+    let ended = false
+    let levels: Vec<f32> = Vec.filled(a.model.info.channels, 0.0)
+    let position = a.position
+    std.sync.Shared.with_mutex(news) { mut n =>
+        for o in n.opened { opened.push(o.clone()) }
+        for x in n.notices { notices.push(x.clone()) }
+        n.opened = []
+        n.notices = []
+        let later: Vec<Mark> = []
+        let latest: Option<Mark> = .None
+        for m in n.marks {
+            if m.at > played {
+                later.push(m.clone())
+                continue
+            }
+            for c in 0..std.num.min(levels.len(), m.levels.len()) { levels[c] = levels[c].max(m.levels[c]) }
+            position = m.position + (played - m.at)
+            latest = .Some(m.clone())
+        }
+        // The last one stays, as the device is in it still, but it was loud only once
+        n.marks = []
+        if latest is .Some(m) { n.marks.push(Mark { at: m.at, position: m.position, levels: [] }) }
+        for m in later { n.marks.push(m.clone()) }
+        if n.end is .Some(end) && played >= end {
+            ended = true
+            n.end = .None
+        }
+    }
+    for o in opened {
+        a.choice = o.choice.clone()
+        a.edits = []
+        position = 0
+        levels = []
+        a.model.playing = false
+        a.model.show_file(o.info.clone(), o.axml, o.chna, data.common_definitions) catch { e => a.model.notice = message_of(e) }
+    }
+    if opened.is_empty() || !notices.is_empty() { for x in notices { a.model.notice = x.clone() } }
+    if ended {
+        a.model.playing = false
+        position = 0
+        let _ = orders.send(Order.Run { on: false })
+        let _ = orders.send(Order.Seek { sample: 0 })
+    }
+    a.position = position
+    a.model.tick(position, a.model.playing, levels, elapsed)
+    ended || !opened.is_empty() || !notices.is_empty()
+}
+
+/// Do what the listener asked for.
+priv fn App.obey(mut a: App, command: player.Command, orders: std.sync.Channel<Order>, jobs: std.sync.Channel<Job>, stop: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { ui.desktop.Host, std.sys.Process }
+{
+    let order = match command {
+        .Open => {
+            let .Some(path) = a.ask_what_to_open() else { return }
+            Order.Open { choice: Choice.File { path } }
+        },
+        .Demo => Order.Open { choice: Choice.Demo },
+        .Play => Order.Run { on: true },
+        .Pause => Order.Run { on: false },
+        .Seek { sample } => {
+            a.position = sample
+            Order.Seek { sample }
+        },
+        .Output { index, mode } => Order.Output { index, mode },
+        .Edit { item, edit } => {
+            let kept: Vec<(u64, ear.Edit)> = []
+            for (i, e) in a.edits { if i != item { kept.push((i, e)) } }
+            kept.push((item, edit))
+            a.edits = kept
+            Order.Edit { item, edit }
+        },
+        .Listen { channels } => Order.Listen { channels: channels.clone() },
+        .Head { yaw, pitch } => Order.Head { yaw, pitch },
+        .Volume { gain } => Order.Gain { gain },
+        .Export { format, output, mode } => {
+            let .Some(path) = a.ask_where_to_write(format, ear.OUTPUTS[output].title(mode)) else { return }
+            let _ = jobs.send(Job { choice: a.choice.clone(), path, edits: a.edits.clone(), format, output, mode })
+            return
+        },
+        .StopExport => {
+            std.sync.Shared.with(stop) { s => s.store(true, .Release) }
+            return
+        },
+    }
+    let _ = orders.send(order)
+}
+
+priv fn App.ask_what_to_open(mut a: App) -> Option<str> needs { ui.desktop.Host, std.sys.Process } {
+    let options = ui.desktop.OpenFileOptions { allowed_extensions: ["wav", "bw64", "rf64"] }
+    let paths = ui.desktop.open_files(options) catch {
+        ui.desktop.Error.Unsupported => return a.ask_zenity(["--file-selection", "--file-filter=ADM BW64 | *.wav *.bw64 *.rf64 *.WAV"]),
+        _ => return .None,
+    }
+    let .Some(chosen) = paths else { return .None }
+    if chosen.is_empty() { .None } else { .Some(chosen[0].clone()) }
+}
+
+priv fn App.ask_where_to_write(mut a: App, format: u64, title: str) -> Option<str> needs { ui.desktop.Host, std.sys.Process } {
+    let ending = if format == 3 { "flac" } else { "wav" }
+    let name = a.model.info.name.clone()
+    let dot = name.rfind(".") catch { _ => name.len() }
+    name = name[0..dot].clone()
+    let label = if format != 0 { title.clone() } else if a.edits.is_empty() { "copy" } else { "edited" }
+    let suggested = "$name ($label).$ending"
+    let path = ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some(suggested.clone()), allowed_extensions: [ending] }) catch {
+        ui.desktop.Error.Unsupported => a.ask_zenity(["--file-selection", "--save", "--confirm-overwrite", "--filename=$suggested"]),
+        _ => .None,
+    }
+    // Writing over the file that is read would lose it
+    if path is .Some(p) && a.choice == (Choice.File { path: p.clone() }) {
+        a.model.writing = player.Writing.Failed { message: "Choose another name than that of the open file." }
+        return .None
+    }
+    path
+}
+
+/// Linux has no dialog that every desktop shares, but most have this program.
+priv fn App.ask_zenity(mut a: App, arguments: [str]) -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.command("zenity")
+    for x in arguments { std.sys.arg(mut command, x.clone()) }
+    let output = std.sys.run_bytes(command, 65536) catch {
+        _ => {
+            a.model.notice = "Install zenity to choose files, or start the player with a file: adm-player file.wav"
+            return .None
+        },
+    }
+    let path = std.text.from_utf8_lossy(output.stdout).trim().clone()
+    if path == "" { .None } else { .Some(path) }
+}

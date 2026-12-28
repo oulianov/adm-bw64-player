@@ -1,0 +1,164 @@
+// Port of the C# player's DodoDecorrelator.cs. All arithmetic is single precision, one rounding per operation, as in the
+// original.
+namespace ear
+
+/// Decorrelated versions of a sound, which are made side by side.
+priv const DODO_VERSIONS: u64 = 4
+/// Silent blocks in a row that are still processed as usual; the next is faded out and the state cleared.
+priv const SILENT_BLOCKS: u64 = 15
+/// How far the fast level may rise above the slow one, and the slow above the fast, before a gain comes down.
+priv const DUCK_MARGIN: f32 = 1.1
+/// Added to every level so that none is zero.
+priv const DUCK_FLOOR: f32 = 1e-8
+/// An object's size is taken once per period of this many blocks, which decides whether to run.
+priv const PERIOD_BLOCKS: u64 = 16
+
+/// The decorrelator of an object with a size: four versions of the object's sound that differ in phase, for the
+/// loudspeakers the object is handed to. The input goes through a short delay and four all-pass stages in series, on four
+/// lanes whose coefficients differ in sign. A transient is held back by a gain that follows the input's level above
+/// 3 kHz, and the all-passes' tail is cut when the level drops.
+priv struct DodoDecorrelator {
+    pre_delay: Vec<f32>
+    pre_at: u64 = 0
+    /// Per all-pass stage, its delay line with the four lanes of each sample side by side
+    lines: Vec<Vec<f32>>
+    line_at: [u64; 4] = [0; 4]
+    fast: f32 = 0.0
+    slow: f32 = 0.0
+    high_pass: f32 = 0.0
+    attack_gain: f32 = 1.0
+    decay_gain: f32 = 1.0
+    /// Cleared and not used since: the next block is faded in
+    fresh: bool = true
+    silent: u64 = 0
+    /// Samples into the current period, whether the object has a size in it, and whether it had in the two before
+    position: u64 = 0
+    sized: bool = false
+    sized_before: bool = false
+    sized_two_before: bool = false
+}
+
+pub fn DodoDecorrelator.new(tuning: DodoDecorrelation) -> DodoDecorrelator {
+    let lines: Vec<Vec<f32>> = []
+    for length in tuning.all_pass_delays { lines.push(Vec.filled(length * DODO_VERSIONS, 0.0)) }
+    DodoDecorrelator { pre_delay: Vec.filled(tuning.pre_delay, 0.0), lines }
+}
+
+/// Decorrelate the next samples of an object, a whole number of blocks that do not cross a period, or as many of silence
+/// when there is no `sound`. `has_size` is only read at the start of a period. `versions` get one version after the
+/// other. Answers whether the decorrelator ran, which it does while the object has a size and for two periods more;
+/// otherwise there is nothing in `versions`.
+pub fn DodoDecorrelator.process(mut d: DodoDecorrelator, data: DodoData, samples: [f32], sound: bool, has_size: bool, mut versions: [f32]) -> bool {
+    let tuning = data.decorrelator
+    let period = PERIOD_BLOCKS * tuning.block
+    let count = versions.len() / DODO_VERSIONS
+    if d.position == 0 { d.sized = has_size }
+    d.position += count
+    let last = d.position >= period
+    let ran = d.sized || d.sized_before || d.sized_two_before
+    if ran {
+        let start: u64 = 0
+        while start < count {
+            d.block(data, samples, sound, start, count, mut versions)
+            start += tuning.block
+        }
+        // A fade-in still pending is dropped at the end of a period
+        if last { d.fresh = false }
+    }
+    if last {
+        if !d.sized { d.clear() }
+        d.sized_two_before = d.sized_before
+        d.sized_before = d.sized
+        d.position = 0
+    }
+    ran
+}
+
+pub fn DodoDecorrelator.reset(mut d: DodoDecorrelator) {
+    d.fresh = false
+    d.clear()
+    d.silent = 0
+    d.position = 0
+    d.sized = false
+    d.sized_before = false
+    d.sized_two_before = false
+}
+
+/// Forget what was played and fade the next block in. The count of silent blocks is kept.
+pub fn DodoDecorrelator.clear(mut d: DodoDecorrelator) {
+    if d.fresh { return }
+    for line in mut d.lines { std.slice.fill(mut line, 0.0) }
+    std.slice.fill(mut d.pre_delay, 0.0)
+    d.line_at = [0; 4]
+    d.pre_at = 0
+    d.fast = 0.0
+    d.slow = 0.0
+    d.high_pass = 0.0
+    d.attack_gain = 1.0
+    d.decay_gain = 1.0
+    d.fresh = true
+}
+
+pub fn DodoDecorrelator.block(mut d: DodoDecorrelator, data: DodoData, samples: [f32], sound: bool, start: u64, count: u64, mut versions: [f32]) {
+    let tuning = data.decorrelator
+    let size = tuning.block
+    let audible = false
+    if sound { for i in start..start + size { audible = audible || samples[i].abs() > 1.1920929e-7 } }
+    if audible {
+        d.silent = 0
+    } else if d.silent > SILENT_BLOCKS {
+        for version in 0..DODO_VERSIONS { std.slice.fill(mut versions[version * count + start..version * count + start + size], 0.0) }
+        return
+    } else {
+        d.silent += 1
+    }
+
+    let fade_in = d.fresh
+    d.fresh = false
+    for i in 0..size {
+        let input: f32 = if sound { samples[start + i] } else { 0.0 }
+        let sample = if fade_in { i.to_f32() / size.to_f32() * input } else { input }
+        let (attack, decay) = d.duck(tuning, sample)
+        let delayed = d.pre_delay[d.pre_at]
+        d.pre_delay[d.pre_at] = sample
+        d.pre_at = (d.pre_at + 1) % d.pre_delay.len()
+        let lanes = std.simd.f32x4.splat(delayed * attack)
+        for stage in 0..DODO_VERSIONS {
+            let cell = d.line_at[stage] * DODO_VERSIONS
+            let k = std.simd.f32x4.load_slice(data.coefficients, stage * DODO_VERSIONS)
+            let old = std.simd.f32x4.load_slice(d.lines[stage], cell)
+            let stored = k * old + lanes
+            lanes = old - k * stored
+            std.simd.f32x4.store_slice(stored, mut d.lines[stage], cell)
+            d.line_at[stage] = (d.line_at[stage] + 1) % tuning.all_pass_delays[stage]
+        }
+        let made = std.simd.f32x4.to_array(lanes * std.simd.f32x4.splat(decay))
+        for version in 0..DODO_VERSIONS { versions[version * count + start + i] = made[version] }
+    }
+
+    if d.silent == SILENT_BLOCKS + 1 {
+        // The last silent block that is processed: faded out, and the state cleared after it
+        for version in 0..DODO_VERSIONS {
+            for i in 0..size { versions[version * count + start + i] *= (size - i).to_f32() / size.to_f32() }
+        }
+        d.clear()
+    }
+}
+
+/// The gains before and after the all-passes for one sample. Both creep back to one; the level above 3 kHz, followed fast
+/// and slowly, pushes the first down when it rises and the second when it falls.
+pub fn DodoDecorrelator.duck(mut d: DodoDecorrelator, tuning: DodoDecorrelation, sample: f32) -> (f32, f32) {
+    d.attack_gain = (d.attack_gain - 1.0) * tuning.release_pole + 1.0
+    d.decay_gain = (d.decay_gain - 1.0) * tuning.release_pole + 1.0
+    let high = tuning.high_pass_pole * (sample + d.high_pass)
+    d.high_pass = high - sample
+    let level = high.abs() + DUCK_FLOOR
+    d.fast = (1.0 - tuning.fast_pole) * level + tuning.fast_pole * d.fast
+    d.slow = (1.0 - tuning.slow_pole) * level + tuning.slow_pole * d.slow
+    let fast_level = if d.fast != 0.0 { d.fast } else { DUCK_FLOOR }
+    let slow_level = if d.slow != 0.0 { d.slow } else { DUCK_FLOOR }
+    if slow_level * DUCK_MARGIN < fast_level * d.attack_gain { d.attack_gain = slow_level * DUCK_MARGIN / fast_level }
+    let limit = fast_level * DUCK_MARGIN / slow_level
+    if limit < d.decay_gain { d.decay_gain = limit }
+    (d.attack_gain, d.decay_gain)
+}

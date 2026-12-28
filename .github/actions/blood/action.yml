@@ -1,0 +1,44 @@
+name: Set up Blood
+description: Installs the Blood compiler the workspace asks for, with a C compiler it can use, and fetches the submodule it needs.
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch blood-media
+      shell: bash
+      run: |
+        git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init --depth 1 blood/vendor/blood-media
+
+    - name: Install a C compiler
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -yq --no-install-recommends clang-19 lld-19
+        echo "BLOOD_CC=/usr/bin/clang-19" >> "$GITHUB_ENV"
+        echo "BLOOD_WASM_LD=/usr/bin/wasm-ld-19" >> "$GITHUB_ENV"
+        echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+
+    - name: Install Blood
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        version="$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' blood/workspace.blood)"
+        curl -fsSL -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+        sh "$RUNNER_TEMP/install.sh" --version "$version"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+    - name: Install Blood
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        $version = [regex]::Match((Get-Content -Raw blood/workspace.blood), 'toolchain: "([0-9.]+)"').Groups[1].Value
+        Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install.ps1"
+        pwsh -NoProfile -File "$env:RUNNER_TEMP\install.ps1" -Version $version -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
+        if ($LASTEXITCODE -ne 0) { throw "Blood could not be installed" }
+        "$env:RUNNER_TEMP\blood\bin" >> $env:GITHUB_PATH
+        "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH

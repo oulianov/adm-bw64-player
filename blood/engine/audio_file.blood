@@ -1,0 +1,142 @@
+// Reads an ADM BW64, RF64 or WAVE file: its scene, and its audio one block at a time, so that a file of any length plays
+// in little memory. The container is read by blood-media.
+namespace ear
+
+/// Channels and samples of a file, read from the ambient `media.io.Source`.
+pub struct AudioFile {
+    priv demuxer: media.container.StreamWavDemuxer
+    priv codec: media.core.CodecId
+    /// Bytes of one sample
+    priv width: u64
+    pub sample_rate: u64
+    pub channels: u64
+    /// Length in samples per channel.
+    pub length: u64
+    /// Channel mask of a WAVE_FORMAT_EXTENSIBLE file, or 0.
+    pub mask: u32
+}
+
+/// Open a file and work out what to render of it.
+pub fn AudioFile.open(common_definitions: [u8], block: u64) -> (AudioFile, Scene) needs { media.io.Source } fails { AdmError } {
+    // The metadata of a film mix can take hundreds of megabytes
+    let limits = media.core.Limits { max_side_data_bytes: 1_073_741_824, max_output_bytes: std.u64.MAX }
+    let options = media.container.DemuxOptions { limits, read_tags: false, read_chapters: false }
+    let demuxer = media.container.StreamWavDemuxer.open_with_config(options, media.container.WavConfig { samples_per_packet: block.to_u32() }) catch { e => fail unreadable(e) }
+    let info = demuxer.info()
+    let stream = info.streams[0]
+    let .Audio(audio) = stream.params else { fail AdmError.Unsupported { message: "The file has no audio." } }
+    let codec = stream.codec
+    let width: u64 = match codec {
+        .PcmS16Le => 2,
+        .PcmS24Le => 3,
+        .PcmS32Le | .PcmF32Le => 4,
+        .PcmF64Le => 8,
+        _ => fail AdmError.Unsupported { message: "The audio of the file is not linear PCM of 16 bits or more." },
+    }
+    let channels = audio.layout.channels().to_u64()
+    let sample_rate = audio.sample_rate.to_u64()
+    let length = (stream.duration ?? 0).to_u64()
+
+    let mask = media.container.riff_layout_to_channel_mask(audio.layout)
+    let axml: [u8] = []
+    let chna: [u8] = []
+    for i in 0..info.side_data.len() {
+        if info.side_data[i].tag == media.container.WAV_SIDE_DATA_TAG_AXML { axml = info.side_data[i].data.view_of() }
+        if info.side_data[i].tag == media.container.WAV_SIDE_DATA_TAG_CHNA { chna = info.side_data[i].data.view_of() }
+    }
+    let scene = Scene.load(axml, chna, common_definitions, channels, sample_rate, mask)?
+    (AudioFile { demuxer, codec, width, sample_rate, channels, length, mask }, scene)
+}
+
+priv fn unreadable(e: media.core.Error) -> AdmError {
+    match e {
+        .Truncated => AdmError.Invalid { message: "The file is cut short." },
+        .Io => AdmError.Invalid { message: "The file could not be read." },
+        .Unsupported => AdmError.Unsupported { message: "This kind of WAVE file cannot be played." },
+        .LimitExceeded => AdmError.Unsupported { message: "The metadata of the file is too large." },
+        _ => AdmError.Invalid { message: "The file is not a WAVE, RF64 or BW64 file." },
+    }
+}
+
+/// The contents of one of the file's chunks that are neither audio nor its format, like "axml" or "dbmd".
+pub fn AudioFile.chunk(f: AudioFile, name: str) -> Option<[u8]> from { f } {
+    let info = f.demuxer.info()
+    for i in 0..info.side_data.len() {
+        let tag = info.side_data[i].tag.clone()
+        if tag == "riff:$name" || tag == "riff:chunk:$name" { return .Some(info.side_data[i].data.view_of()) }
+    }
+    .None
+}
+
+/// The resolution of the samples, for people to read.
+pub fn AudioFile.resolution(f: AudioFile) -> str {
+    match f.codec {
+        .PcmF32Le => "32-bit float",
+        .PcmF64Le => "64-bit float",
+        _ => "${f.width * 8}-bit",
+    }
+}
+
+pub fn AudioFile.is_float(f: AudioFile) -> bool { f.codec is .PcmF32Le | .PcmF64Le }
+
+pub fn AudioFile.bits(f: AudioFile) -> u64 { f.width * 8 }
+
+/// Whether the file is a BW64 or RF64, as opposed to a plain RIFF WAVE.
+pub fn AudioFile.container(f: AudioFile) -> str {
+    match f.demuxer.flavor() {
+        .Bw64 => "BW64",
+        .Rf64 => "RF64",
+        .W64 => "Wave64",
+        _ => "WAVE",
+    }
+}
+
+/// Go on reading from a sample.
+pub fn AudioFile.seek(mut f: AudioFile, sample: u64) needs { media.io.Source } fails { AdmError } {
+    f.demuxer.seek(.Some(0), std.num.min(sample, f.length).to_i64(), media.container.SeekFlags.exact()) catch { e => fail unreadable(e) }
+}
+
+/// The next block as it is in the file, or None at the end.
+pub fn AudioFile.next_packet(mut f: AudioFile) -> Option<media.core.Packet> needs { media.io.Source } fails { AdmError } {
+    f.demuxer.read_packet() catch { e => fail unreadable(e) }
+}
+
+/// Read the next block of all channels, as loud as the C# player reads them. Past the end it is filled with silence.
+/// Answers how many samples there were.
+pub fn AudioFile.read(mut f: AudioFile, mut into: Channels) -> u64 needs { media.io.Source } fails { AdmError } {
+    let packet = f.next_packet()?
+    let count: u64 = 0
+    if packet is .Some(p) {
+        count = p.data.len() / (f.width * f.channels)
+        for c in 0..f.channels { decode_channel(f.codec, p.data, f.channels, c, count, mut into.samples[c * into.block..c * into.block + count]) }
+    }
+    for c in 0..f.channels {
+        into.active[c] = true
+        std.slice.fill(mut into.samples[c * into.block + count..(c + 1) * into.block], 0.0)
+    }
+    count
+}
+
+/// Take one channel out of interleaved samples.
+priv fn decode_channel(codec: media.core.CodecId, data: [u8], channels: u64, channel: u64, count: u64, mut target: [f32]) {
+    match codec {
+        .PcmS16Le => {
+            let scale: f32 = 1.0 / 32767.0
+            for i in 0..count { target[i] = std.bytes.load_i16_le(data, (i * channels + channel) * 2).to_f32() * scale }
+        },
+        .PcmS24Le => {
+            let scale: f32 = 1.0 / 8388608.0
+            for i in 0..count { target[i] = std.bytes.load_i24_le(data, (i * channels + channel) * 3).to_f32() * scale }
+        },
+        .PcmS32Le => {
+            let scale: f32 = 1.0 / 2147483648.0
+            for i in 0..count { target[i] = std.bytes.load_i32_le(data, (i * channels + channel) * 4).to_f32() * scale }
+        },
+        .PcmF64Le => {
+            for i in 0..count { target[i] = std.f64.from_bits(std.bytes.load_u64_le(data, (i * channels + channel) * 8)).to_f32() }
+        },
+        _ => {
+            for i in 0..count { target[i] = std.f32.from_bits(std.bytes.load_u32_le(data, (i * channels + channel) * 4)) }
+        },
+    }
+}

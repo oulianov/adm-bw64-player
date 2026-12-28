@@ -1,0 +1,112 @@
+// The piece as a file: an ADM WAVE that is not stored anywhere. Its audio is made when it is read.
+namespace demo
+
+priv const FRAME: u64 = CHANNELS * 3
+
+/// Get the piece ready to be read. The common definitions are those the renderer works with.
+pub fn Song.new(common_definitions: [u8]) -> Song fails { ear.AdmError } {
+    let adm = ear.Adm.load([], [], common_definitions)?
+    let pack = adm.common_place("AP_00010005")
+    let channels: Vec<Option<u64>> = []
+    for c in 0..BED { channels.push(.Some(c)) }
+    let bed = ear.NewBed { name: "Pad", pack: .Some(pack), formats: adm.packs[pack].channels.clone(), channels }
+    let objects: Vec<ear.NewObject> = []
+    for i in 0..NAMES.len() { objects.push(ear.NewObject { name: NAMES[i].clone(), channel: BED + i, blocks: blocks_of(i) }) }
+    let format = ear.AudioFormat { sample_rate: RATE.to_u64(), bits: 24, length: length_in_samples() }
+    let chunks = ear.new_adm(adm, "Orbit", [bed], objects, CHANNELS, format)?
+
+    let out = std.bytes.Bytes.new()
+    let data = length_in_samples() * FRAME
+    let whole = 12 + 24 + padded(chunks.chna.len()) + padded(chunks.axml.len()) + padded(data)
+    out.push_bytes(std.bytes.of_str("RIFF"))
+    out.push_u32_le((whole - 8).to_u32())
+    out.push_bytes(std.bytes.of_str("WAVE"))
+    out.push_bytes(std.bytes.of_str("fmt "))
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(CHANNELS.to_u16())
+    out.push_u32_le(RATE.to_u32())
+    out.push_u32_le((RATE.to_u64() * FRAME).to_u32())
+    out.push_u16_le(FRAME.to_u16())
+    out.push_u16_le(24)
+    put_chunk(mut out, "chna", chunks.chna)
+    put_chunk(mut out, "axml", chunks.axml)
+    out.push_bytes(std.bytes.of_str("data"))
+    out.push_u32_le(data.to_u32())
+    Song { notes: score(), header: std.bytes.Bytes.into_vec(out) }
+}
+
+priv fn padded(length: u64) -> u64 { 8 + length + length % 2 }
+
+priv fn put_chunk(mut out: std.bytes.Bytes, name: str, data: [u8]) {
+    out.push_bytes(std.bytes.of_str(name))
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+    if data.len() % 2 == 1 { out.push_bytes([0u8]) }
+}
+
+/// Length of the file in bytes.
+pub fn Song.size(s: Song) -> u64 {
+    let data = length_in_samples() * FRAME
+    s.header.len() + data + data % 2
+}
+
+/// Samples of a channel.
+pub fn Song.play(s: Song, channel: u64, first: u64, mut out: [f32]) {
+    std.slice.fill(mut out, 0.0)
+    let from = first.to_f64() / RATE
+    let to = (first + out.len()).to_f64() / RATE
+    for n in s.notes[channel] {
+        if n.start > to { break }
+        if n.end() > from { n.play(first, mut out) }
+    }
+}
+
+/// Bytes of the file from a position on, up to `most` of them. Answers how many there were.
+pub fn Song.read(s: Song, at: u64, most: u64, mut into: std.bytes.Bytes) -> u64 {
+    let end = std.num.min(at + most, s.size())
+    if at >= end { return 0 }
+    if at < s.header.len() {
+        let to = std.num.min(end, s.header.len())
+        into.push_bytes(s.header[at..to])
+        return to - at
+    }
+    // Whole frames around the part, up to a number that does not take long
+    let first = (at - s.header.len()) / FRAME
+    let last = std.num.min((end - s.header.len() + FRAME - 1) / FRAME, first + 4096)
+    let count = last - first
+    let frames: Vec<u8> = Vec.filled(count * FRAME, 0)
+    let samples: Vec<f32> = Vec.filled(count, 0.0)
+    for c in 0..CHANNELS {
+        s.play(c, first, mut samples)
+        for i in 0..count {
+            let x = (samples[i].to_f64() * 8388608.0).round().clamp(-8388608.0, 8388607.0).to_i32()
+            let p = (i * CHANNELS + c) * 3
+            frames[p] = (x & 0xff).to_u8()
+            frames[p + 1] = ((x >> 8) & 0xff).to_u8()
+            frames[p + 2] = ((x >> 16) & 0xff).to_u8()
+        }
+    }
+    let skip = at - s.header.len() - first * FRAME
+    let take = std.num.min(end - at, count * FRAME - skip)
+    into.push_bytes(frames[skip..skip + take])
+    take
+}
+
+priv fn cell(x: u64) -> std.cell.Cell<u64> { std.cell.Cell.new(x) }
+
+/// The piece as a source, for a session.
+pub layer Source.Song(move song: Song, at: u64): media.io.Source {
+    let pos: std.cell.Cell<u64> = cell(at)
+    fn read_some(max_bytes: u64, mut into: std.bytes.Bytes) -> u64 {
+        let got = song.read(pos.get(), max_bytes, mut into)
+        pos.set(pos.get() + got)
+        got
+    }
+    fn seek(to: media.io.SeekFrom) -> u64 fails { media.core.Error } {
+        pos.set(media.io.resolve_seek(to, pos.get(), song.size(), song.size())?)
+        pos.get()
+    }
+    fn size() -> Option<u64> { .Some(song.size()) }
+    fn position() -> u64 { pos.get() }
+}

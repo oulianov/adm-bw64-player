@@ -1,0 +1,159 @@
+namespace ear
+
+/// What the renderer needs to know about one block of an object. The position is `cube` when `cartesian` is set, `polar`
+/// otherwise. The extent is in degrees for polar blocks and in room units for Cartesian ones, the gain is linear, and
+/// `diffuse` goes from 0 for a fully direct sound to 1 for a fully diffuse one.
+@derive(Copy, Eq, Show)
+pub struct ObjectMetadata {
+    pub polar: Polar = Polar {}
+    pub cube: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub cartesian: bool = false
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub depth: f64 = 0.0
+    pub gain: f64 = 1.0
+    pub diffuse: f64 = 0.0
+}
+
+/// One audioBlockFormat of an object. Times are in seconds from the start of the file; a block without a start time and
+/// duration lasts for the whole file.
+@derive(Copy, Show)
+pub struct Block {
+    pub metadata: ObjectMetadata
+    pub start: Option<f64> = .None
+    pub duration: Option<f64> = .None
+    /// How long the move from the previous block takes, from jumpPosition's interpolationLength. None means the whole
+    /// block, unless the block does not directly follow another one.
+    pub interpolation: Option<f64> = .None
+}
+
+/// The bounds ADM allows around a position of a bed channel.
+@derive(Copy, Show)
+pub struct Bounds {
+    pub min: Option<f64> = .None
+    pub max: Option<f64> = .None
+}
+
+/// Position of a bed channel: azimuth, elevation and distance, or X, Y and Z.
+@derive(Copy, Show)
+pub struct SpeakerPosition {
+    pub cartesian: bool = false
+    pub a: f64 = 0.0
+    pub b: f64 = 0.0
+    pub c: f64 = 1.0
+    pub a_bounds: Bounds = Bounds {}
+    pub b_bounds: Bounds = Bounds {}
+    pub c_bounds: Bounds = Bounds {}
+    /// Whether the channel is locked to an edge of the screen.
+    pub screen_edge_lock: bool = false
+}
+
+/// What the renderer needs to know about a bed (DirectSpeakers) channel.
+pub struct SpeakerMetadata {
+    /// Speaker labels in order of priority, like "M+030" or "urn:itu:bs:2051:0:speaker:M+030".
+    pub labels: Vec<str> = []
+    pub position: SpeakerPosition = SpeakerPosition {}
+    /// The channel's low-pass frequency in Hz, which marks it as LFE when it is 200 Hz or lower.
+    pub low_pass: Option<f64> = .None
+    pub high_pass: Option<f64> = .None
+    /// The pack the channel belongs to, like "AP_00010003", which selects downmix rules.
+    pub pack: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Normalization {
+    Sn3d
+    N3d
+    FuMa
+}
+
+/// What the renderer needs to know about a group of HOA (ambisonics) channels: the order and degree of each.
+pub struct HoaMetadata {
+    pub orders: Vec<i64>
+    pub degrees: Vec<i64>
+    pub normalization: Normalization = Normalization.Sn3d
+}
+
+/// Something to render: channels of the file with the metadata that says how. Channel numbers are zero-based positions
+/// in the file's interleaved samples.
+pub enum Item {
+    Object { channel: u64, blocks: Vec<Block> }
+    Bed { channel: u64, metadata: SpeakerMetadata }
+    Hoa { channels: Vec<u64>, metadata: HoaMetadata }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// No panning region of the layout handles a position.
+    Unpannable
+    /// The layout cannot be panned over.
+    UnsupportedLayout
+    /// The metadata cannot be rendered.
+    UnsupportedMetadata
+    /// The data is for another sample rate.
+    SampleRate
+    /// The BEAR data file is not one this renderer understands.
+    BadData
+}
+
+/// Where an object is between two of its blocks at one moment: its gains are those of block `from` and block `to` mixed
+/// by `mix` (0 is all from, 1 is all to). Silent when `to` is None.
+@derive(Copy, Eq, Show)
+pub struct TimelinePoint {
+    pub from: Option<u64> = .None
+    pub to: Option<u64> = .None
+    pub mix: f64 = 0.0
+}
+
+/// The blocks that determine an object's gains at a time in seconds, read the way the BEAR does but as a function of
+/// time instead of a stream of updates, so playback can start anywhere. The search starts at block `first`, which skips
+/// the blocks already played.
+pub fn timeline_at(blocks: Vec<Block>, first: u64, time: f64) -> TimelinePoint {
+    // The current block is the last one that has started, as blocks are fed to the renderer when they start
+    let current: Option<u64> = .None
+    for i in first..blocks.len() {
+        let block = blocks[i]
+        let .Some(start) = block.start else { return TimelinePoint { to: .Some(i), mix: 1.0 } }
+        if block.duration is .None { return TimelinePoint { to: .Some(i), mix: 1.0 } }
+        if start > time { break }
+        current = .Some(i)
+    }
+    let .Some(at) = current else { return TimelinePoint {} }
+    let block = blocks[at]
+    let start = block.start ?? 0.0
+    let duration = block.duration ?? 0.0
+    if time > start + duration { return TimelinePoint {} }
+
+    // A block is only moved into from one that ends exactly where it starts
+    let follows = at > first && ((blocks[at - 1].start ?? 0.0) + (blocks[at - 1].duration ?? 0.0) - start).abs() < 1e-9
+    let interpolation = if follows { (block.interpolation ?? duration).min(duration) } else { 0.0 }
+    if interpolation <= 0.0 || time >= start + interpolation { return TimelinePoint { to: .Some(at), mix: 1.0 } }
+    TimelinePoint { from: .Some(at - 1), to: .Some(at), mix: (time - start) / interpolation }
+}
+
+/// Finds the block to start a timeline search from, remembering where the last search ended: a search from the start of
+/// the list would cost more than rendering for an object with thousands of blocks.
+@derive(Copy)
+pub struct Cursor {
+    priv current: u64 = 0
+    /// Whether all blocks are timed and in order, which is when skipping the blocks already played changes nothing.
+    priv ordered: bool = false
+}
+
+pub fn Cursor.new(blocks: Vec<Block>) -> Cursor {
+    let last = std.f64.NEG_INFINITY
+    for block in blocks {
+        let .Some(start) = block.start else { return Cursor {} }
+        if block.duration is .None || start < last { return Cursor {} }
+        last = start
+    }
+    Cursor { ordered: true }
+}
+
+/// The first block a timeline search for this time needs.
+pub fn Cursor.seek(mut c: Cursor, blocks: Vec<Block>, time: f64) -> u64 {
+    if !c.ordered { return 0 }
+    if c.current >= blocks.len() || (blocks[c.current].start ?? 0.0) > time { c.current = 0 }
+    while c.current + 1 < blocks.len() && (blocks[c.current + 1].start ?? 0.0) <= time { c.current += 1 }
+    if c.current == 0 { 0 } else { c.current - 1 }
+}

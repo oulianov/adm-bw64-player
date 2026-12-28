@@ -1,0 +1,378 @@
+// The blood of the room. Each object is a wound: drops cling to it, go where it goes and swell when it gets louder. The
+// hardest hits throw off a few small ones, which fall into the pool below. Neighbouring drops push and pull each other as
+// in a liquid. Only sound, and sources that are moved, set anything in motion: without them all of it comes to rest.
+namespace player
+
+/// Drops there are.
+pub const DROPS: u64 = 2400
+/// Cells along each side of the pool, half its width, and its height in the room.
+pub const POOL: u64 = 160
+pub const POOL_HALF: f32 = 2.6
+pub const POOL_AT: f32 = -1.16
+
+/// How far drops feel each other.
+priv const REACH: f32 = 0.085
+priv const SLOTS: u64 = 8192
+priv const GRAVITY: f32 = 3.4
+/// How much louder a source has to get at once to throw drops off, and how large those are at most.
+priv const HARD: f32 = 0.3
+priv const SMALL: f32 = 0.02
+/// Seconds after which all of it is at rest.
+priv const STILL: f32 = 3.0
+
+@derive(Copy, Default)
+@repr(C)
+pub struct Drop {
+    pub x: f32, pub y: f32, pub z: f32
+    /// Its radius; 0 while it is in the pool.
+    pub size: f32
+    pub vx: f32, pub vy: f32, pub vz: f32
+    /// How fresh it is, from 0 to 1.
+    pub heat: f32
+    ax: f32, ay: f32, az: f32
+    pressure: f32, near: f32
+    /// Its radius when it has grown.
+    full: f32
+    owner: u32
+    next: u32
+    cx: i32, cy: i32, cz: i32
+    clings: bool
+}
+
+/// What drops cling to.
+@derive(Copy, Default)
+pub struct Wound {
+    pub x: f32, pub y: f32, pub z: f32
+    pub level: f32
+    /// How far its drops spread.
+    pub spread: f32
+    pub open: bool
+    vx: f32, vy: f32, vz: f32
+    /// How much louder it just got.
+    hit: f32
+    slow: f32
+    held: f32
+}
+
+/// Two drops that feel each other: which, how much from 0 to 1, and how far apart they are.
+@derive(Copy)
+priv struct Pair { a: u32, b: u32, near: f32, far: f32 }
+
+pub struct Fluid {
+    pub drops: Vec<Drop> = []
+    pub pool: Vec<f32> = []
+    priv flow: Vec<f32> = []
+    priv wounds: Vec<Wound> = []
+    priv slots: Vec<u32> = []
+    priv seed: u32 = 2463534242
+    priv pairs: Vec<Pair> = []
+    priv owed: f32 = 0.0
+    /// Seconds without anything that moves it.
+    priv calm: f32 = 0.0
+    /// Goes up with every step, so that who draws it knows whether it changed.
+    pub moves: u64 = 0
+    /// For listeners who asked for less motion: drops stay on their wounds.
+    pub gentle: bool = false
+}
+
+priv fn Fluid.chance(mut f: Fluid) -> f32 {
+    let x = f.seed
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    f.seed = x
+    (x >> 8).to_f32() / 16777216.0
+}
+
+/// A direction, every one as likely.
+priv fn Fluid.way(mut f: Fluid) -> (f32, f32, f32) {
+    let z = f.chance() * 2.0 - 1.0
+    let around = f.chance() * 6.2831853
+    let flat = std.f32.sqrt(1.0f32 - z * z)
+    (flat * std.f32.cos(around), flat * std.f32.sin(around), z)
+}
+
+/// Start over, with the drops at the wounds.
+pub fn Fluid.fill(mut f: Fluid, wounds: [Wound]) {
+    f.wounds = []
+    for w in wounds { f.wounds.push(w) }
+    f.pool = Vec.filled(POOL * POOL, 0.0f32)
+    f.flow = Vec.filled(POOL * POOL, 0.0f32)
+    f.slots = Vec.filled(SLOTS, 0u32)
+    f.drops = []
+    if !f.is_open() { return }
+    for _ in 0..DROPS {
+        let part = f.chance()
+        // Many small ones and a few large
+        f.drops.push(Drop { full: 0.009f32 + 0.044 * part * part * part, ..Drop.default() })
+    }
+    for i in 0..DROPS {
+        f.bleed(i)
+        // Close to the middle, from where they push each other out
+        let d = f.drops[i]
+        let w = f.wounds[d.owner.to_u64()]
+        f.drops[i] = Drop { size: d.full, x: mix_to(w.x, d.x), y: mix_to(w.y, d.y), z: mix_to(w.z, d.z), ..d }
+    }
+    // It starts at rest
+    f.calm = STILL
+    for _ in 0..90u64 { f.step(0.0166) }
+    for i in 0..DROPS { f.drops[i] = Drop { vx: 0.0, vy: 0.0, vz: 0.0, heat: 0.0, ..f.drops[i] } }
+}
+
+priv fn mix_to(middle: f32, x: f32) -> f32 { middle + (x - middle) * 0.4 }
+
+priv fn Fluid.is_open(f: Fluid) -> bool {
+    for w in f.wounds { if w.open { return true } }
+    false
+}
+
+/// Bring a drop to a wound: most to those that sound, and to those with few.
+priv fn Fluid.bleed(mut f: Fluid, i: u64) {
+    let all = 0.0f32
+    let share = DROPS.to_f32() / f.wounds.len().to_f32()
+    for w in f.wounds { if w.open { all += (0.04f32 + w.level * w.level) / (1.0f32 + 3.0 * w.held / share) } }
+    let left = f.chance() * all
+    let chosen: Option<u64> = .None
+    for k in 0..f.wounds.len() {
+        let w = f.wounds[k]
+        if !w.open { continue }
+        chosen = .Some(k)
+        left -= (0.04f32 + w.level * w.level) / (1.0f32 + 3.0 * w.held / share)
+        if left <= 0.0 { break }
+    }
+    let .Some(k) = chosen else { return }
+    let (x, y, z) = f.way()
+    let far = (0.05f32 + w_spread(f.wounds[k])) * f.chance()
+    let w = f.wounds[k]
+    f.wounds[k].held += 1.0
+    f.drops[i] = Drop {
+        x: w.x + x * far, y: w.y + y * far, z: w.z + z * far
+        full: f.drops[i].full, owner: k.to_u32(), clings: true, heat: w.level, ..Drop.default()
+    }
+}
+
+priv fn w_spread(w: Wound) -> f32 { 0.06f32 + w.spread * 0.5 }
+
+/// Move on by some seconds. Shows at most 60 steps a second.
+pub fn Fluid.flow_on(mut f: Fluid, wounds: [Wound], passed: f32) {
+    if wounds.len() != f.wounds.len() || (f.drops.is_empty() && any_open(wounds)) {
+        f.fill(wounds)
+        f.moves += 1
+    }
+    f.owed += passed
+    if f.drops.is_empty() || f.owed < 0.0155 { return }
+    let elapsed = std.f32.min(f.owed, 0.1)
+    f.owed = 0.0
+    f.calm += elapsed
+    for k in 0..wounds.len() {
+        let w = wounds[k]
+        let old = f.wounds[k]
+        let far = std.f32.abs(w.x - old.x) + std.f32.abs(w.y - old.y) + std.f32.abs(w.z - old.z)
+        // One that jumps takes its drops along
+        let glides = old.open && far < 0.6
+        if old.open && !glides { f.carry(k, w.x - old.x, w.y - old.y, w.z - old.z) }
+        let slow = old.slow + (w.level - old.slow) * (1.0f32 - std.f32.exp(0.0f32 - elapsed * 14.0))
+        let hit = if f.gentle { 0.0f32 } else { std.f32.max(w.level - old.slow - 0.12, 0.0) * w.level }
+        if w.open && (hit > 0.0 || far > 1e-5 || w.level > 0.01) || w.open != old.open || w.spread != old.spread { f.calm = 0.0 }
+        f.wounds[k] = Wound {
+            vx: if glides { (w.x - old.x) / elapsed } else { 0.0 }, vy: if glides { (w.y - old.y) / elapsed } else { 0.0 }
+            vz: if glides { (w.z - old.z) / elapsed } else { 0.0 }
+            hit, slow, held: old.held, ..w
+        }
+        if hit > 0.0 && w.open { f.press(w.x, w.y, 0.18, hit * -4.0 * elapsed) }
+    }
+    if f.calm > STILL { return }
+    f.moves += 1
+    let steps = std.num.clamp<u64>((elapsed * 60.0 + 0.6).to_u64(), 1, 4)
+    for _ in 0..steps {
+        f.step(elapsed / steps.to_f32())
+        f.ripple()
+        for k in 0..f.wounds.len() { f.wounds[k].hit = 0.0 }
+    }
+}
+
+priv fn Fluid.carry(mut f: Fluid, wound: u64, x: f32, y: f32, z: f32) {
+    for i in 0..f.drops.len() {
+        let d = f.drops[i]
+        if d.clings && d.owner.to_u64() == wound { f.drops[i] = Drop { x: d.x + x, y: d.y + y, z: d.z + z, ..d } }
+    }
+}
+
+priv fn any_open(wounds: [Wound]) -> bool {
+    for w in wounds { if w.open { return true } }
+    false
+}
+
+priv fn slot_of(x: i32, y: i32, z: i32) -> u64 {
+    ((x.to_i64() * 73856093) ^ (y.to_i64() * 19349663) ^ (z.to_i64() * 83492791)).to_u64() % SLOTS
+}
+
+priv fn cell_of(x: f32) -> i32 { ((x + 40.0) / REACH).to_i32() }
+
+priv fn Fluid.step(mut f: Fluid, dt: f32) {
+    f.meet()
+    // As in Blood's own liquid: too few neighbours pull, too many push, and those very close push harder
+    for i in 0..f.drops.len() {
+        f.drops[i].pressure = std.f32.min((f.drops[i].pressure - 2.7) * 0.35, 3.0)
+        f.drops[i].near = std.f32.min(f.drops[i].near * 0.46, 3.0)
+    }
+    for p in f.pairs {
+        let a = f.drops[p.a.to_u64()]
+        let b = f.drops[p.b.to_u64()]
+        let q = p.near
+        let push = 11.0f32 * q * (a.pressure + b.pressure + q * (a.near + b.near)) / p.far
+        let drag = 5.0f32 * q * q
+        let x = (a.x - b.x) * push + (b.vx - a.vx) * drag
+        let y = (a.y - b.y) * push + (b.vy - a.vy) * drag
+        let z = (a.z - b.z) * push + (b.vz - a.vz) * drag
+        f.drops[p.a.to_u64()].ax += x
+        f.drops[p.a.to_u64()].ay += y
+        f.drops[p.a.to_u64()].az += z
+        f.drops[p.b.to_u64()].ax -= x
+        f.drops[p.b.to_u64()].ay -= y
+        f.drops[p.b.to_u64()].az -= z
+    }
+    for i in 0..f.drops.len() { f.move_drop(i, dt) }
+}
+
+/// Find the drops that feel each other, and how crowded each is.
+priv fn Fluid.meet(mut f: Fluid) {
+    for i in 0..SLOTS { f.slots[i] = 0 }
+    for k in 0..f.wounds.len() { f.wounds[k].held = 0.0 }
+    f.pairs.clear()
+    for i in 0..f.drops.len() {
+        let d = f.drops[i]
+        if d.clings { f.wounds[d.owner.to_u64()].held += 1.0 }
+        d.cx = cell_of(d.x)
+        d.cy = cell_of(d.y)
+        d.cz = cell_of(d.z)
+        let density = 0.0f32
+        let near = 0.0f32
+        for z in 0..3i32 { for y in 0..3i32 { for x in 0..3i32 {
+            let cx = d.cx + x - 1
+            let cy = d.cy + y - 1
+            let cz = d.cz + z - 1
+            let j = f.slots[slot_of(cx, cy, cz)]
+            while j != 0 {
+                let o = f.drops[j.to_u64() - 1]
+                let other = j - 1
+                j = o.next
+                if o.cx != cx || o.cy != cy || o.cz != cz { continue }
+                let d2 = (d.x - o.x) * (d.x - o.x) + (d.y - o.y) * (d.y - o.y) + (d.z - o.z) * (d.z - o.z)
+                if d2 >= REACH * REACH || d2 < 1e-9 { continue }
+                let far = std.f32.sqrt(d2)
+                let q = 1.0f32 - far / REACH
+                density += q * q
+                near += q * q * q
+                f.drops[other.to_u64()].pressure += q * q
+                f.drops[other.to_u64()].near += q * q * q
+                f.pairs.push(Pair { a: i.to_u32(), b: other, near: q, far })
+            }
+        } } }
+        let slot = slot_of(d.cx, d.cy, d.cz)
+        f.drops[i] = Drop { pressure: density, near, ax: 0.0, ay: 0.0, az: 0.0, next: f.slots[slot], ..d }
+        f.slots[slot] = i.to_u32() + 1
+    }
+}
+
+/// The speed of a drop that clings is that beside its wound.
+priv fn Fluid.move_drop(mut f: Fluid, i: u64, dt: f32) {
+    let d = f.drops[i]
+    let w = f.wounds[d.owner.to_u64()]
+    if d.clings {
+        // Most of the way it goes along; the rest makes it longer
+        d.x += w.vx * dt * 0.94
+        d.y += w.vy * dt * 0.94
+        d.z += w.vz * dt * 0.94
+        let dx = w.x - d.x
+        let dy = w.y - d.y
+        let dz = w.z - d.z
+        let far = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        let pull = 70.0f32 / (1.0f32 + w.spread * 6.0)
+        let drag = 6.0f32 + 12.0 * std.f32.max(1.0f32 - w.slow * 3.0, 0.0) + 8.0 * f.calm
+        d.ax += dx * pull - d.vx * drag
+        d.ay += dy * pull - d.vy * drag
+        d.az += dz * pull - d.vz * drag
+        if w.level > 0.1 && !f.gentle {
+            // Its surface trembles with what is loud
+            let (x, y, z) = f.way()
+            let shake = w.level * w.level * 14.0
+            d.ax += x * shake
+            d.ay += y * shake
+            d.az += z * shake
+        }
+        if w.hit > 0.0 {
+            let out = w.hit * (1.0f32 + 4.0 * f.chance()) / (far + 0.02)
+            d.vx -= dx * out
+            d.vy -= dy * out
+            d.vz -= dz * out
+            d.heat = 1.0
+            if w.hit > HARD && d.full < SMALL && f.chance() < (w.hit - HARD) * 0.03 {
+                let (sx, sy, sz) = f.way()
+                let throw_ = 0.6f32 + 2.4 * w.hit * f.chance()
+                d.vx = w.vx + (sx - dx / (far + 0.02)) * throw_
+                d.vy = w.vy + (sy - dy / (far + 0.02)) * throw_
+                d.vz = w.vz + (sz * 0.7 - dz / (far + 0.02)) * throw_ + 0.5
+                d.clings = false
+            }
+        }
+    } else {
+        d.az -= GRAVITY
+        let air = std.f32.exp(0.0f32 - dt * 0.35)
+        d.vx *= air
+        d.vy *= air
+        d.vz *= air
+    }
+    // Where an object ends its drops shrink, and come back at another
+    let gone = d.clings && !w.open
+    d.size += (if gone { 0.0f32 - 0.002 } else { d.full } - d.size) * std.f32.min(dt * 5.0, 1.0)
+    if gone && d.size <= 0.0 {
+        d.size = 0.0
+        f.drops[i] = d
+        f.bleed(i)
+        return
+    }
+    d.vx = std.f32.clamp(d.vx + d.ax * dt, -7.0, 7.0)
+    d.vy = std.f32.clamp(d.vy + d.ay * dt, -7.0, 7.0)
+    d.vz = std.f32.clamp(d.vz + d.az * dt, -7.0, 7.0)
+    d.x += d.vx * dt
+    d.y += d.vy * dt
+    d.z += d.vz * dt
+    d.heat = std.f32.max(d.heat * std.f32.exp(0.0f32 - dt * 2.2), if d.clings { w.level } else { 0.0 })
+    f.drops[i] = d
+    if d.z < POOL_AT {
+        f.press(d.x, d.y, 0.03f32 + d.size * 1.6, d.vz * (0.0016f32 + d.size * 0.13))
+        if f.is_open() { f.bleed(i) } else { f.drops[i] = Drop { full: d.full, z: POOL_AT, owner: d.owner, clings: true, ..Drop.default() } }
+    }
+}
+
+/// Push the pool down, or up, around a place.
+pub fn Fluid.press(mut f: Fluid, x: f32, y: f32, radius: f32, by: f32) {
+    let cell = POOL_HALF * 2.0 / POOL.to_f32()
+    let cx = (x + POOL_HALF) / cell
+    let cy = (y + POOL_HALF) / cell
+    let reach = std.f32.max(radius / cell, 1.3)
+    let last = POOL.to_f32() - 2.0
+    if cx < reach + 1.0 || cy < reach + 1.0 || cx > last - reach || cy > last - reach { return }
+    for j in (cy - reach).to_u64()..=(cy + reach).to_u64() {
+        for i in (cx - reach).to_u64()..=(cx + reach).to_u64() {
+            let dx = (i.to_f32() - cx) / reach
+            let dy = (j.to_f32() - cy) / reach
+            let q = 1.0f32 - dx * dx - dy * dy
+            if q > 0.0 { f.flow[j * POOL + i] += by * q * q }
+        }
+    }
+}
+
+/// Waves on the pool: each cell is pulled to the height of those around it.
+priv fn Fluid.ripple(mut f: Fluid) {
+    let keep = 0.982f32 - 0.05 * std.f32.min(f.calm, 1.0)
+    for j in 1..(POOL - 1) {
+        for i in 1..(POOL - 1) {
+            let at = j * POOL + i
+            let around = f.pool[at - 1] + f.pool[at + 1] + f.pool[at - POOL] + f.pool[at + POOL]
+            f.flow[at] = (f.flow[at] + (around - 4.0 * f.pool[at]) * 0.22) * keep
+        }
+    }
+    for i in 0..f.pool.len() { f.pool[i] = (f.pool[i] + f.flow[i]) * 0.997 }
+}

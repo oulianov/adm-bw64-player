@@ -1,0 +1,24 @@
+/// The player as a program for macOS, Windows and Linux.
+Package {
+    name: "desktop"
+    entry: "desktop.main"
+    caps: [.Fs, .Process, .Env, .Clock, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "player" }
+        Dep { name: "demo" }
+        Dep { name: "media.core" }
+        Dep { name: "media.io" }
+        Dep { name: "media.io.fs", caps: [.Fs] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["adm_*"]
+        common: Link { c_sources: ["speaker.c", "place.c"], include_dirs: ["."] }
+        macos: Link { frameworks: ["AudioToolbox", "CoreAudio"] }
+        linux: Link { libs: ["dl", "pthread"] }
+        windows: Link { libs: ["ole32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    }
+}

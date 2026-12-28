@@ -1,0 +1,21 @@
+/// The engine as a WebAssembly module, for a Web Worker. The page gives it the file to read and the file to write.
+Package {
+    name: "web_engine"
+    caps: []
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "demo" }
+        Dep { name: "media.core" }
+        Dep { name: "media.io" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "host_size", "host_read", "host_write"
+            "engine_new", "engine_open", "engine_filter", "engine_modes", "engine_message", "engine_chunk", "engine_info", "engine_read", "engine_seek", "engine_position"
+            "engine_output", "engine_fold", "engine_head", "engine_edit", "engine_listen", "engine_levels"
+            "engine_export", "engine_export_step", "engine_export_report"
+            "demo_new", "demo_size", "demo_read"
+        ]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

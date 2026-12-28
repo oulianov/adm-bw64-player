@@ -1,0 +1,313 @@
+// The interface as a WebAssembly module: the functions Blood's web host (web/blood-ui) steps and reads it through, and
+// those the page uses to tell it what is played and to learn what the listener wants.
+namespace web_ui
+
+struct State {
+    model: player.Model
+    surface: ui.web.Surface<player.Msg>
+    /// Numbers of commands not read yet, in the form `ui_commands` describes.
+    commands: Vec<f64> = []
+}
+
+@export("open_surface")
+pub fn open_surface(width: f32, height: f32, reduced: bool) -> u64 {
+    let model = player.Model.new(false)
+    model.fluid.gentle = reduced
+    model.resize(width.to_f64(), height.to_f64())
+    std.hot.box_new<State>(State { model, surface: ui.web.Surface.open<player.Msg>(width, height, reduced) })
+}
+
+@export("close_surface")
+pub fn close_surface(handle: u64) -> bool { std.hot.try_box_drop<State>(handle) }
+
+@export("step_surface")
+pub fn step_surface(handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut header: [u32]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if kind == ui.engine.EV_RESIZE { s.model.resize(a.to_f64() / 16.0, b.to_f64() / 16.0) }
+    let h = s.surface.step_with(mut s.model, now_ns, kind, mods, a, b, player.draw, |mut m, move msg, move cmds| {
+        m.handle(msg)
+        move cmds
+    })
+    ui.web.write_header(h, mut header)
+}
+
+@export("edit_surface")
+pub fn edit_surface(handle: u64, id: u64, time_ns: u64, basis: u64, command: u32, anchor: u32, caret: u32, data: [u8]) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.surface.edit_with(mut s.model, id, time_ns, basis, command, anchor, caret, data, player.draw, |mut m, move msg, move cmds| {
+        m.handle(msg)
+        move cmds
+    })
+}
+
+/// Show a file. `info` holds its sample rate, channels, length in samples, bits per sample, whether those are floating
+/// point, and its channel mask. Answers false when its metadata cannot be read, which the interface then says.
+@export("ui_show_file")
+pub fn ui_show_file(handle: u64, name: [u8], axml: [u8], chna: [u8], common: [u8], container: [u8], info: [f64]) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if info.len() < 6 { return false }
+    let about = player.FileInfo {
+        name: std.text.from_utf8_lossy(name), container: std.text.from_utf8_lossy(container), sample_rate: info[0].to_u64()
+        channels: info[1].to_u64(), length: info[2].to_u64(), bits: info[3].to_u64(), is_float: info[4] != 0.0, mask: info[5].to_u32()
+    }
+    s.surface.win.invalidate()
+    s.model.show_file(move about, axml, chna, common) catch {
+        ear.AdmError.Invalid { message } | ear.AdmError.Unsupported { message } => {
+            s.model.notice = message
+            return false
+        },
+    }
+    true
+}
+
+/// Say something, or nothing.
+@export("ui_notice")
+pub fn ui_notice(handle: u64, text: [u8]) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.model.notice = std.text.from_utf8_lossy(text)
+    s.surface.win.invalidate()
+}
+
+/// Which render modes there are to choose from, by their numbers.
+@export("ui_modes")
+pub fn ui_modes(handle: u64, modes: [u8]) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.model.modes = []
+    for mode in modes { s.model.modes.push(ear.RENDER_MODES[mode.to_u64()]) }
+    s.surface.win.invalidate()
+}
+
+/// How an export goes: 0 nothing, 1 under way with `done` from 0 to 1, 2 done and 3 failed with a message.
+@export("ui_writing")
+pub fn ui_writing(handle: u64, state: u32, done: f64, text: [u8]) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.model.writing = match state {
+        1 => player.Writing.Busy { done },
+        2 => player.Writing.Done { message: std.text.from_utf8_lossy(text) },
+        3 => player.Writing.Failed { message: std.text.from_utf8_lossy(text) },
+        _ => player.Writing.No,
+    }
+    s.surface.win.invalidate()
+}
+
+/// What is played now, before a frame.
+@export("ui_tick")
+pub fn ui_tick(handle: u64, position: f64, playing: bool, levels: [f32], elapsed: f64) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.model.tick(position.max(0.0).to_u64(), playing, levels, elapsed)
+    s.surface.win.invalidate()
+}
+
+/// What the listener wants, as numbers: for each command its kind, how many numbers follow, and those. The kinds are
+/// 0 open, 1 demo, 2 play, 3 pause, 4 seek (sample), 5 output (index, render mode), 6 edit (item, and the edit as
+/// `ear.Edit.to_numbers` gives it), 7 listen (a number per channel), 8 head (yaw, pitch), 9 volume (gain),
+/// 10 export (format, output, render mode), 11 stop the export. Answers how many numbers there are; when `out` is too short nothing
+/// is copied, and they are kept.
+@export("ui_commands")
+pub fn ui_commands(handle: u64, mut out: [f64]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    for command in s.model.take_commands() {
+        let (kind, numbers) = numbers_of(command)
+        s.commands.push(kind)
+        s.commands.push(numbers.len().to_f64())
+        for x in numbers { s.commands.push(x) }
+    }
+    let count = s.commands.len()
+    if count <= out.len() {
+        for i in 0..count { out[i] = s.commands[i] }
+        s.commands = []
+    }
+    count.to_u32()
+}
+
+priv fn numbers_of(c: player.Command) -> (f64, Vec<f64>) {
+    match c {
+        .Open => (0.0, []),
+        .Demo => (1.0, []),
+        .Play => (2.0, []),
+        .Pause => (3.0, []),
+        .Seek { sample } => (4.0, [sample.to_f64()]),
+        .Output { index, mode } => (5.0, [index.to_f64(), mode.number()]),
+        .Edit { item, edit } => {
+            let numbers: Vec<f64> = [item.to_f64()]
+            for x in edit.to_numbers() { numbers.push(x) }
+            (6.0, numbers)
+        },
+        .Listen { channels } => {
+            let numbers: Vec<f64> = []
+            for x in channels { numbers.push(x.to_f64()) }
+            (7.0, numbers)
+        },
+        .Head { yaw, pitch } => (8.0, [yaw, pitch]),
+        .Volume { gain } => (9.0, [gain]),
+        .Export { format, output, mode } => (10.0, [format.to_f64(), output.to_f64(), mode.number()]),
+        .StopExport => (11.0, []),
+    }
+}
+
+/// The room, for the page to draw. First 12 numbers: the camera's yaw, pitch, distance, middle X and Y and focal length,
+/// a number that changes whenever the blood moved, the head's yaw, and the numbers of sources, of loudspeakers, of drops
+/// and of cells along a side of the pool.
+/// Then 8 for each source: its place, level, how far it spreads, whether it is solid, whether it is chosen (2) or pointed
+/// at (1), and 0; 3 for each loudspeaker; 8 for each drop: its place, radius, speed and heat; and the height of each cell
+/// of the pool. Answers how many there are.
+@export("ui_room")
+pub fn ui_room(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let m = s.model
+    let speakers = m.speaker_places()
+    let shown: Vec<u64> = []
+    for i in 0..m.now.len() { if m.now[i].place is .Some(_) { shown.push(i) } }
+    let count = 12 + shown.len() * 8 + speakers.len() * 3 + m.fluid.drops.len() * 8 + m.fluid.pool.len()
+    if count > out.len() { return count.to_u32() }
+    let c = m.camera
+    let side: u64 = if m.fluid.pool.is_empty() { 0 } else { player.POOL }
+    let head = [
+        c.yaw, c.pitch, c.distance, c.x, c.y, c.focal, (m.fluid.moves % 1000000).to_f64(), m.head
+        shown.len().to_f64(), speakers.len().to_f64(), m.fluid.drops.len().to_f64(), side.to_f64()
+    ]
+    for i in 0..12u64 { out[i] = head[i].to_f32() }
+    let at: u64 = 12
+    for i in shown {
+        let now = m.now[i]
+        let place = now.place ?? ear.Vec3.of(0.0, 0.0, 0.0)
+        out[at] = place.x.to_f32()
+        out[at + 1] = place.y.to_f32()
+        out[at + 2] = place.z.to_f32()
+        out[at + 3] = now.level.to_f32()
+        out[at + 4] = now.size.max(now.diffuse * 0.4).to_f32()
+        out[at + 5] = if m.is_fixed(i) { 1.0 } else { 0.0 }
+        out[at + 6] = if m.selected == .Some(i) { 2.0 } else if m.hovered == .Some(i) { 1.0 } else { 0.0 }
+        out[at + 7] = 0.0
+        at += 8
+    }
+    for p in speakers {
+        out[at] = p.x.to_f32()
+        out[at + 1] = p.y.to_f32()
+        out[at + 2] = p.z.to_f32()
+        at += 3
+    }
+    for d in m.fluid.drops {
+        out[at] = d.x
+        out[at + 1] = d.y
+        out[at + 2] = d.z
+        out[at + 3] = d.size
+        out[at + 4] = d.vx
+        out[at + 5] = d.vy
+        out[at + 6] = d.vz
+        out[at + 7] = d.heat
+        at += 8
+    }
+    for height in m.fluid.pool {
+        out[at] = height
+        at += 1
+    }
+    count.to_u32()
+}
+
+// Reborrow `out` as `out[0u64..len]` so its scope ends before `defer` restores `s`
+// (all `Surface.copy_*` planes hold plain `Copy` values, never views into `s`).
+@export("read_surface_text")
+pub fn read_surface_text(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_text(mut out[0u64..len])
+}
+
+@export("read_surface_quads")
+pub fn read_surface_quads(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_quads(mut out[0u64..len])
+}
+
+@export("read_surface_tris")
+pub fn read_surface_tris(handle: u64, mut out: [ui.engine.TriInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_tris(mut out[0u64..len])
+}
+
+@export("read_surface_icons")
+pub fn read_surface_icons(handle: u64, mut out: [ui.engine.IconRun]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_icons(mut out[0u64..len])
+}
+
+@export("read_surface_runs")
+pub fn read_surface_runs(handle: u64, mut out: [ui.engine.TextRun]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_runs(mut out[0u64..len])
+}
+
+@export("read_surface_glyphs")
+pub fn read_surface_glyphs(handle: u64, mut out: [ui.engine.GlyphInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_glyphs(mut out[0u64..len])
+}
+
+@export("read_surface_strokes")
+pub fn read_surface_strokes(handle: u64, mut out: [ui.engine.StrokeInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_strokes(mut out[0u64..len])
+}
+
+@export("read_surface_images")
+pub fn read_surface_images(handle: u64, mut out: [ui.engine.ImageInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_images(mut out[0u64..len])
+}
+
+@export("read_surface_clips")
+pub fn read_surface_clips(handle: u64, mut out: [ui.engine.ClipRect]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_clips(mut out[0u64..len])
+}
+
+@export("read_surface_controls")
+pub fn read_surface_controls(handle: u64, mut out: [ui.engine.A11yNode]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_controls(mut out[0u64..len])
+}
+
+@export("read_surface_names")
+pub fn read_surface_names(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_names(mut out[0u64..len])
+}
+
+@export("read_surface_surfaces")
+pub fn read_surface_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_surfaces(mut out[0u64..len])
+}

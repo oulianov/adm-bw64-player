@@ -1,0 +1,53 @@
+// The view of the room: X to the right, Y to the front, Z up, from -1 to 1, seen from behind and above the listener.
+namespace player
+
+@derive(Copy)
+pub struct Camera {
+    /// Turn around the room and height over it, in radians. At 0 the front of the room is far away in the middle.
+    pub yaw: f64 = -0.42
+    pub pitch: f64 = 0.38
+    pub distance: f64 = 4.6
+    /// Middle of the picture and focal length, in points.
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub focal: f64 = 1.0
+}
+
+/// A place in the picture. `scale` is how many points a unit of the room takes there; 0 is behind the camera.
+@derive(Copy)
+pub struct Spot { pub x: f64, pub y: f64, pub depth: f64, pub scale: f64 }
+
+pub fn Camera.right(c: Camera) -> ear.Vec3 { ear.Vec3.of(c.yaw.cos(), c.yaw.sin(), 0.0) }
+
+pub fn Camera.forward(c: Camera) -> ear.Vec3 { ear.Vec3.of(0.0 - c.yaw.sin() * c.pitch.cos(), c.yaw.cos() * c.pitch.cos(), 0.0 - c.pitch.sin()) }
+
+pub fn Camera.eye(c: Camera) -> ear.Vec3 { c.forward().scaled(0.0 - c.distance) }
+
+pub fn Camera.project(c: Camera, p: ear.Vec3) -> Spot {
+    let forward = c.forward()
+    let right = c.right()
+    let v = p.sub(c.eye())
+    let depth = v.dot(forward)
+    if depth < 0.05 { return Spot { x: 0.0, y: 0.0, depth, scale: 0.0 } }
+    let scale = c.focal / depth
+    Spot { x: c.x + v.dot(right) * scale, y: c.y - v.dot(right.cross(forward)) * scale, depth, scale }
+}
+
+/// The direction in the room of a point of the picture.
+pub fn Camera.ray(c: Camera, x: f64, y: f64) -> ear.Vec3 {
+    let forward = c.forward()
+    let right = c.right()
+    forward.add(right.scaled((x - c.x) / c.focal)).add(right.cross(forward).scaled((c.y - y) / c.focal))
+}
+
+/// Where a point of the picture is on the plane through `on` that `normal` stands on, if it is in front of the camera and
+/// not too far.
+pub fn Camera.on_plane(c: Camera, x: f64, y: f64, on: ear.Vec3, normal: ear.Vec3) -> Option<ear.Vec3> {
+    let eye = c.eye()
+    let ray = c.ray(x, y)
+    let slope = ray.dot(normal)
+    if slope.abs() < 1e-3 { return .None }
+    let t = on.sub(eye).dot(normal) / slope
+    if t <= 0.0 || t > 30.0 { return .None }
+    .Some(eye.add(ray.scaled(t)))
+}

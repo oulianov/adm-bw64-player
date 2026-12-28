@@ -1,0 +1,12 @@
+/// The player's interface, the same on the desktop and on the web. It holds what is shown and turns what the listener does
+/// into commands, which the program around it carries out: it plays, reads and writes nothing itself.
+Package {
+    name: "player"
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

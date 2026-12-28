@@ -1,0 +1,176 @@
+// Synthesizer voices. Each is a function of the time since its note began and nothing else, so a note can be heard from
+// the middle, and the piece can be read from anywhere.
+namespace demo
+
+pub const RATE: f64 = 48000.0
+
+/// The kinds of sound there are.
+@derive(Copy, Eq, Show)
+pub enum Voice { Pad, Kick, Sub, Bass, Pluck, Bell, Lead, Choir }
+
+/// A note of a channel. Times are in seconds.
+@derive(Copy, Show)
+pub struct Note {
+    pub voice: Voice
+    pub start: f64
+    /// How long it is held; what rings on is part of the voice.
+    pub length: f64
+    pub frequency: f64 = 0.0
+    pub gain: f64 = 1.0
+    /// Sets notes of the same voice apart: detuning, phases, noise.
+    pub seed: u64 = 0
+}
+
+/// When nothing is left of the note.
+pub fn Note.end(n: Note) -> f64 {
+    n.start + n.length + match n.voice {
+        .Pad => 3.0,
+        .Kick => 0.6,
+        .Sub => 0.9,
+        .Bass => 0.15,
+        .Pluck => 0.9,
+        .Bell => 5.0,
+        .Lead => 0.8,
+        .Choir => 1.8,
+    }
+}
+
+/// Sine of a number of turns.
+priv fn turn(x: f64) -> f64 {
+    // A polynomial over a quarter turn each way, exact to about 1e-7
+    let r = x - (x + 0.5).floor()
+    let q = if r > 0.25 { 0.5 - r } else if r < -0.25 { -0.5 - r } else { r }
+    let z = q * q
+    q * (6.283185307179586 + z * (-41.34170224039975 + z * (81.60524927607504 + z * (-76.70585975306136 + z * (42.05869394489765 - z * 15.09464257682298)))))
+}
+
+/// Harmonics of a phase in turns, each with its weight, by Clenshaw's recurrence.
+priv fn stack(x: f64, weights: [f64]) -> f64 {
+    let twice = 2.0 * turn(x + 0.25)
+    let one: f64 = 0.0
+    let two: f64 = 0.0
+    let h = weights.len()
+    while h > 0 {
+        h -= 1
+        let next = weights[h] + twice * one - two
+        two = one
+        one = next
+    }
+    one * turn(x)
+}
+
+/// A number from -1 to 1 that looks random.
+@overflow(wrap)
+priv fn hash(x: u64) -> f64 {
+    let h = x * 0x9E37_79B9_7F4A_7C15
+    h = (h ^ (h >> 30)) * 0xBF58_476D_1CE4_E5B9
+    h = (h ^ (h >> 27)) * 0x94D0_49BB_1331_11EB
+    h = h ^ (h >> 31)
+    (h >> 11).to_f64() / 4503599627370496.0 - 1.0
+}
+
+/// White noise at a sample of a note, a pure function of its number.
+@overflow(wrap)
+priv fn noise(seed: u64, i: i64) -> f64 { hash(seed * 1_000_003 + (i + 1_000_000).to_u64()) }
+
+/// Goes from 0 to 1 over a time, without corners.
+priv fn rise(t: f64, over: f64) -> f64 {
+    let x = (t / over).clamp(0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// A bell curve around 0.
+priv fn bump(x: f64, width: f64) -> f64 { (0.0 - x * x / (width * width)).exp() }
+
+/// Keeps the loudest moment of the piece below full scale on headphones.
+priv const MASTER: f64 = 0.58
+
+/// Add samples of the note to `out`, whose first is at a time from the start of the piece.
+pub fn Note.play(n: Note, first: u64, mut out: [f32]) {
+    let from = (n.start * RATE).round().to_i64()
+    let begin = first.to_i64() - from
+    let last = ((n.end() - n.start) * RATE).to_i64()
+    let vowel: Vec<f64> = if n.voice is .Choir { ah(n) } else { [] }
+    for k in 0..out.len() {
+        let i = begin + k.to_i64()
+        if i < 0 || i >= last { continue }
+        out[k] += (MASTER * n.gain * n.sample(i, i.to_f64() / RATE, vowel)).to_f32()
+    }
+}
+
+priv const HARMONICS: u64 = 8
+
+/// How loud the harmonics of each singer of a choir are: those near the resonances of an open "ah" stand out.
+priv fn ah(n: Note) -> Vec<f64> {
+    let levels: Vec<f64> = []
+    for singer in 0..3u64 {
+        for h in 1..HARMONICS + 1 {
+            let at = n.singer(singer) * h.to_f64()
+            levels.push(bump(at - 650.0, 260.0) + 0.55 * bump(at - 1080.0, 240.0) + 0.12 * bump(at - 2650.0, 380.0) + 0.16 / h.to_f64())
+        }
+    }
+    levels
+}
+
+/// The pitch of a singer, who is slightly out of tune.
+priv fn Note.singer(n: Note, singer: u64) -> f64 { n.frequency * (1.0 + 0.004 * hash(n.seed + singer)) }
+
+/// The note at a sample since it began.
+priv fn Note.sample(n: Note, i: i64, t: f64, vowel: [f64]) -> f64 {
+    let f = n.frequency
+    let held = n.length
+    match n.voice {
+        .Pad => {
+            let level = rise(t, 1.6) * (1.0 - rise(t - held, 3.0))
+            // Two slightly mistuned stacks of harmonics that open and close slowly
+            let a = f * (1.0 + 0.0022 * hash(n.seed))
+            let b = f * (1.0 - 0.0019 * hash(n.seed + 7))
+            let open = 0.55 + 0.35 * turn(t * 0.11 + 0.1 * hash(n.seed + 3))
+            let weights = [1.0f64, open / 2.0, open * open / 3.0, open * open * open / 4.0, open * open * open * open / 5.0]
+            let x = stack(a * t, weights) + stack(b * t + 0.3, weights)
+            level * x * 0.5
+        },
+        .Kick => {
+            // The pitch falls from 190 to 46 Hz: the phase is the integral of that
+            let phase = 46.0 * t + 144.0 * 0.028 * (1.0 - (0.0 - t / 0.028).exp())
+            let click = noise(n.seed, i) * (0.0 - t / 0.003).exp() * 0.25
+            (turn(phase) * (0.0 - t / 0.16).exp() + click) * (1.0 - rise(t - 0.45, 0.15))
+        },
+        .Sub => turn(41.0 * t + 1.6 * (1.0 - (0.0 - t / 0.05).exp())) * rise(t, 0.004) * (0.0 - t / 0.24).exp() * (1.0 - rise(t - 0.6, 0.3)),
+        .Bass => {
+            let level = rise(t, 0.006) * (1.0 - rise(t - held, 0.15))
+            let growl = (0.6 + 1.5 * (0.0 - t / 0.13).exp()) * level
+            let x = turn(f * t + growl * 0.16 * turn(2.0 * f * t) + growl * 0.09 * turn(3.0 * f * t))
+            level * (x + 0.35 * turn(0.5 * f * t))
+        },
+        .Pluck => {
+            let bright = 0.42 * (0.0 - t / 0.09).exp() + 0.03
+            turn(f * t + bright * turn(2.0 * f * t + 0.05 * turn(7.0 * f * t))) * rise(t, 0.003) * (0.0 - t / 0.19).exp() * (1.0 - rise(t - held - 0.6, 0.3))
+        },
+        .Bell => {
+            let x: f64 = 0.0
+            let partials: [(f64, f64, f64); 6] = [(0.5, 0.5, 2.2), (1.0, 1.0, 1.6), (1.19, 0.45, 1.1), (2.0, 0.5, 0.8), (2.74, 0.32, 0.5), (5.4, 0.18, 0.16)]
+            for (ratio, level, decay) in partials { x += level * turn(f * ratio * t) * (0.0 - t / decay).exp() }
+            x * 0.6 * rise(t, 0.002) * (1.0 - rise(t - held - 4.0, 1.0))
+        },
+        .Lead => {
+            let level = rise(t, 0.05) * (1.0 - rise(t - held, 0.8))
+            // Vibrato sets in once the note is under way
+            let depth = 0.0045 * rise(t - 0.25, 0.5)
+            let phase = f * t - f * depth * turn(5.3 * t + 0.25) / (5.3 * 6.283185307179586)
+            let x = turn(phase + 0.11 * turn(phase)) + 0.42 * turn(2.0 * phase + 0.1 * turn(3.0 * phase)) + 0.16 * turn(3.0 * phase)
+            level * x * 0.7
+        },
+        .Choir => {
+            let level = rise(t, 0.7) * (1.0 - rise(t - held, 1.8))
+            let x: f64 = 0.0
+            for singer in 0..3u64 {
+                let own = n.singer(singer)
+                let speed = 4.7 + 0.6 * hash(n.seed + singer + 11)
+                let phase = own * t + own * 0.006 * turn(speed * t + hash(n.seed + singer + 5)) / speed / 6.283185307179586 * 6.0
+                x += stack(phase, vowel[singer * HARMONICS..(singer + 1) * HARMONICS])
+            }
+            level * x * 0.3
+        },
+    }
+}

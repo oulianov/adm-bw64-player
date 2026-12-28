@@ -1,0 +1,149 @@
+// Works out which pack and channel each track of an audioObject (or of the whole chna chunk) belongs to, as BS.2127
+// section 5.2 requires. A port of ear.core.select_items.pack_allocation.
+namespace ear
+
+/// A channel to fill in a pack: the track given to it must carry this channel format and refer to one of the packs on
+/// the way from the root pack to the channel.
+priv struct PackSlot {
+    channel: u64
+    packs: Vec<u64>
+}
+
+/// A pack with all the channels of its nested packs.
+priv struct FlatPack {
+    root: u64
+    slots: Vec<PackSlot>
+}
+
+/// What a channel of a pack has been given.
+@derive(Copy, Eq)
+priv enum Filled {
+    Nothing
+    Silence
+    Track { track: u64 }
+}
+
+/// A pack, by its position in the list of packs, whose channels are being filled in.
+priv struct PackUse {
+    pack: u64
+    slots: Vec<Filled>
+}
+
+/// Every way to use each track exactly once to fill complete packs, up to two. No result means the references
+/// contradict each other, more than one that they are ambiguous. Silent tracks (None) come last. The packs in `refs`
+/// must be used, one use per entry; None allows any pack.
+priv fn allocate_packs(adm: Adm, packs: Vec<FlatPack>, tracks: Vec<Option<u64>>, refs: Option<Vec<u64>>) -> Vec<Vec<PackUse>> {
+    let solutions: Vec<Vec<PackUse>> = []
+    let usable: Vec<u64> = []
+    for i in 0..packs.len() { usable.push(i) }
+    place_tracks(adm, packs, usable, tracks, refs, [], mut solutions)
+    solutions
+}
+
+priv fn fits(adm: Adm, track: Option<u64>, slot: PackSlot) -> bool {
+    let .Some(at) = track else { return true }
+    let t = adm.tracks[at]
+    t.channel == .Some(slot.channel) && slot.packs.contains(t.pack ?? std.u64.MAX)
+}
+
+/// Try each place the first track could go, in a pack already started or in a new one, and go on with the rest.
+priv fn place_tracks(adm: Adm, packs: Vec<FlatPack>, candidates: Vec<u64>, tracks: Vec<Option<u64>>, refs: Option<Vec<u64>>, partial: Vec<PackUse>, mut solutions: Vec<Vec<PackUse>>) {
+    let empty: u64 = 0
+    for use in partial {
+        for slot in use.slots {
+            if slot == .Nothing { empty += 1 }
+        }
+    }
+    if tracks.is_empty() {
+        let all_used = if refs is .Some(left) { left.is_empty() } else { true }
+        if all_used && empty == 0 { solutions.push(partial.clone()) }
+        return
+    }
+    if tracks.len() < empty { return }
+
+    // Drop the packs that cannot be completed any more: too large, not asked for, or with a channel no track fits
+    let usable: Vec<u64> = []
+    for c in candidates {
+        let pack = packs[c]
+        if pack.slots.len() > tracks.len() - empty { continue }
+        if refs is .Some(asked) && !asked.contains(pack.root) { continue }
+        let possible = true
+        for slot in pack.slots {
+            let some = false
+            for track in tracks { some = some || fits(adm, track, slot) }
+            possible = possible && some
+        }
+        if possible { usable.push(c) }
+    }
+
+    let first = tracks[0]
+    let rest: Vec<Option<u64>> = []
+    for i in 1..tracks.len() { rest.push(tracks[i]) }
+    for i in 0..partial.len() {
+        if place_track(adm, packs, first, partial[i]) is .Some(placed) {
+            let next = partial.clone()
+            next[i] = placed
+            fill_obvious(adm, packs, usable, rest, refs, next, mut solutions)
+            // Silence fits anywhere, so trying other places would only repeat the same solution
+            if first is .None || solutions.len() > 1 { return }
+        }
+    }
+    for c in usable {
+        let left: Option<Vec<u64>> = .None
+        if refs is .Some(asked) {
+            let others: Vec<u64> = []
+            let used = false
+            for r in asked {
+                if !used && r == packs[c].root { used = true } else { others.push(r) }
+            }
+            if !used { continue }
+            left = .Some(others)
+        }
+        let started = PackUse { pack: c, slots: Vec.filled(packs[c].slots.len(), Filled.Nothing) }
+        if place_track(adm, packs, first, started) is .Some(placed) {
+            let next = partial.clone()
+            next.push(placed)
+            fill_obvious(adm, packs, usable, rest, left, next, mut solutions)
+            if solutions.len() > 1 { return }
+        }
+    }
+}
+
+/// A pack with a track in the first empty channel it fits, if there is one.
+priv fn place_track(adm: Adm, packs: Vec<FlatPack>, track: Option<u64>, use: PackUse) -> Option<PackUse> {
+    for i in 0..use.slots.len() {
+        if use.slots[i] == .Nothing && fits(adm, track, packs[use.pack].slots[i]) {
+            let placed = use.clone()
+            placed.slots[i] = if track is .Some(at) { Filled.Track { track: at } } else { Filled.Silence }
+            return .Some(placed)
+        }
+    }
+    .None
+}
+
+/// Fill the empty channels only one track fits, and give up when a channel has no possible track. This keeps the search
+/// for the cases that are really ambiguous.
+priv fn fill_obvious(adm: Adm, packs: Vec<FlatPack>, candidates: Vec<u64>, tracks: Vec<Option<u64>>, refs: Option<Vec<u64>>, partial: Vec<PackUse>, mut solutions: Vec<Vec<PackUse>>) {
+    let left = tracks.clone()
+    let filled = partial.clone()
+    for u in 0..filled.len() {
+        for i in 0..filled[u].slots.len() {
+            if filled[u].slots[i] != .Nothing { continue }
+            let first: Option<u64> = .None
+            let count: u64 = 0
+            for t in 0..left.len() {
+                if fits(adm, left[t], packs[filled[u].pack].slots[i]) {
+                    if first is .None { first = .Some(t) }
+                    count += 1
+                }
+            }
+            let .Some(at) = first else { return }
+            // Silent tracks come last and are all the same, so one of them is as good as another
+            if count == 1 || left[at] is .None {
+                filled[u].slots[i] = if left[at] is .Some(track) { Filled.Track { track } } else { Filled.Silence }
+                let _ = left.remove_copy(at) catch { _ => .None }
+            }
+        }
+    }
+    place_tracks(adm, packs, candidates, left, refs, filled, mut solutions)
+}

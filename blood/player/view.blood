@@ -1,0 +1,355 @@
+// The interface: the room behind everything, with the controls around it.
+namespace player
+
+pub fn draw(m: Model, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    v.stack("root", ui.Box.fill()) { mut v =>
+        let night = v.style(ui.Style { bg: if m.draws_room { .Some(ui.Color.from_rgb(0x0a0a0a, 1.0)) } else { .None } })
+        v.col("room", ui.Box { h: .Fill, w: .Fill, style: night }) { mut v => if !m.picture.is_none() { v.image("picture", ui.Size { w: vp.w, h: vp.h }, m.picture) } }
+        v.on_input { move e => match e.kind {
+            .Down { button: .Left, clicks } => if clicks == 2 && m.item_at(e.x.to_f64(), e.y.to_f64()) is .None { .Send(.ResetView) } else { .Send(.RoomDown { x: e.x.to_f64(), y: e.y.to_f64(), vertical: e.mods.shift }) },
+            .Move => .Send(.RoomMove { x: e.x.to_f64(), y: e.y.to_f64() }),
+            .Up { .. } | .Cancel => .Send(.RoomUp),
+            .Leave => .Send(.RoomLeave),
+            .Wheel { dy, .. } => .Send(.Zoom { by: (dy.to_f64() * 0.0022).clamp(-0.3, 0.3).exp() }),
+            _ => .Pass,
+        } }
+        if !m.scene.is_empty() { labels(m, mut v) }
+        if !m.heard && !m.scene.is_empty() && !(m.panel && m.width < WIDE) { welcome(m, mut v) }
+        let front = v.style(ui.Style { pad: ui.Insets.all(12.0) })
+        v.col("front", ui.Box { h: .Fill, gap: 10.0, style: front }) { mut v =>
+            header(m, mut v, vp.w)
+            if m.notice != "" {
+                let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x3d0610, 0.94)), radius: 4.0, pad: ui.Insets.xy(12.0, 8.0), font: ui.Font.sized(13.0, 0) })
+                v.row("notice", ui.Box { w: .Hug, max_w: 640.0, style }) { mut v => say(mut v, "text", m.notice, 13.0, 0xfecaca) }
+            }
+            v.row("middle", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                if m.panel && !m.scene.is_empty() { panel(m, mut v) }
+            }
+            if !m.scene.is_empty() { transport(m, mut v, vp.w) }
+        }
+        if m.exporting { export_dialog(m, mut v) }
+        v.key(.Space, ui.Mods {}, .PlayOrPause)
+        v.key(.Left, ui.Mods {}, .Skip { seconds: -5.0 })
+        v.key(.Right, ui.Mods {}, .Skip { seconds: 5.0 })
+        v.key(.Escape, ui.Mods {}, .Deselect)
+        v.key(.Char { ch: 111 }, ui.Mods { cmd: true }, .Open)
+    }
+}
+
+/// What to do first, until something is played.
+priv fn welcome(m: Model, mut v: ui.View<Msg>) {
+    let wide: f64 = 292.0
+    let left = ((m.free_width() - wide) / 2.0).max(12.0)
+    v.col("welcome", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: left.to_f32(), top: (m.height * 0.66).to_f32(), right: 0.0, bottom: 0.0 } }) { mut v =>
+        let style = v.style(ui.Style {
+            font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center), radius: 4.0, pad: ui.Insets.xy(20.0, 12.0), color: .Some(ui.Color.from_rgb(TEXT, 1.0))
+            bg: .Some(ui.Color.from_rgb(RED, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0xef4444, 1.0))
+        })
+        v.button_box("start", if ear.OUTPUTS[m.output].binaural { "Put on headphones and play" } else { "Play" }, .Fixed { pt: wide.to_f32() }, .Fixed { pt: 46.0 }, style, .PlayOrPause)
+    }
+}
+
+/// The names of the sources, next to them.
+priv fn labels(m: Model, mut v: ui.View<Msg>) {
+    v.stack("labels", ui.Box.fill()) { mut v =>
+        for i in 0..m.items.len() {
+            let picked = m.selected == .Some(i) || m.hovered == .Some(i)
+            // In a crowd only those that sound are named
+            if !picked && (m.items.len() > 40 && m.now[i].level < 0.12) { continue }
+            let .Some(place) = m.now[i].place else { continue }
+            let spot = m.camera.project(place)
+            let beside = spot.x + 6.0 + spot.scale * m.reach_of(i)
+            if spot.scale <= 0.0 || spot.x < 0.0 || spot.y < 0.0 || beside > m.free_width() - 60.0 || spot.y > m.height - 20.0 { continue }
+            v.col_ix(i, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: beside.to_f32(), top: (spot.y - 8.0).to_f32(), right: 0.0, bottom: 0.0 } }) { mut v =>
+                let loud = (0.35 + m.now[i].level * 0.6).min(1.0)
+                let style = v.style(ui.Style { font: ui.Font.sized(if picked { 12.0 } else { 10.5 }, ui.FACE_MONO), color: .Some(white(if picked { 1.0 } else { (loud * 10.0).round().to_f32() / 10.0 })) })
+                v.text("name", m.name_of(i), style)
+            }
+        }
+    }
+}
+
+priv fn header(m: Model, mut v: ui.View<Msg>, width: f32) {
+    let names: Vec<str> = []
+    for o in ear.OUTPUTS { names.push(o.name.clone()) }
+    let narrow = width < WIDE.to_f32() * 0.6
+    let style = sheet(mut v, 8.0, false)
+    v.row("header", ui.Box { h: .Fixed { pt: 52.0 }, gap: 8.0, align: .Center, style }) { mut v =>
+        small_button(mut v, "open", "Open", .Secondary, false, .Open)
+        if !narrow { small_button(mut v, "demo", "Demo", .Ghost, false, .Demo) }
+        v.col("file", ui.Box { gap: 1.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            if m.scene.is_empty() {
+                say(mut v, "name", "No file is open", 13.0, QUIET)
+            } else {
+                if !narrow { say_in(mut v, "name", m.info.name, 13.0, TEXT, ui.FACE_SEMIBOLD) }
+                if width > 700.0 { say_in(mut v, "about", about(m), 11.0, FAINT) }
+            }
+        }
+        if !m.scene.is_empty() {
+            v.stack("output", ui.Box { w: .Fixed { pt: 118.0 }, h: .Hug }) { mut v =>
+                ui.kit.select(mut v, "choice", "Output", names, .Some(m.output), m.choosing_output, .Dark, .ChooseOutput, |i| Msg.Output { index: i })
+                // The web host does not draw the icon of the menu
+                if !m.draws_room {
+                    v.canvas_static("arrow", ui.Size { w: 118.0, h: 34.0 }) { mut c =>
+                        let edge = ui.canvas.StrokeStyle { width: 1.5, ink: white(0.4) }
+                        c.line(ui.canvas.Pt.new(96.0, 14.5), ui.canvas.Pt.new(101.0, 19.5), edge)
+                        c.line(ui.canvas.Pt.new(101.0, 19.5), ui.canvas.Pt.new(106.0, 14.5), edge)
+                    }
+                }
+            }
+            small_button(mut v, "export", "Export", .Primary, false, .ShowExport)
+            small_button(mut v, "panel", if narrow { if m.panel { "Hide" } else { "List" } } else if m.panel { "Hide list" } else { "Show list" }, .Ghost, false, .Panel)
+        }
+    }
+}
+
+priv fn about(m: Model) -> str {
+    let objects: u64 = 0
+    let beds: u64 = 0
+    for item in m.scene[0].items { match item { .Object { .. } => objects += 1, .Bed { .. } => beds += 1, _ => {} } }
+    let parts = "${m.info.container}, ${m.info.channels} channels at ${std.text.fmt_f64_fixed(m.info.sample_rate.to_f64() / 1000.0, if m.info.sample_rate % 1000 == 0 { 0 } else { 1 })} kHz"
+    if objects + beds > 0 && !m.scene[0].adm.tracks.is_empty() { "$parts, $objects objects and $beds bed channels" } else { parts }
+}
+
+priv const INSIDE: f32 = 320.0
+
+priv fn panel(m: Model, mut v: ui.View<Msg>) {
+    let style = sheet(mut v, 12.0)
+    v.col("panel", ui.Box { w: .Fixed { pt: PANEL.to_f32() }, h: .Fill, gap: 10.0, style }) { mut v =>
+        ui.kit.segments(mut v, "tabs", ["Sources", "Metadata"], if m.tab == .Sources { 0 } else { 1 }, INSIDE, .Dark, |i| Msg.Tab { tab: if i == 0 { Tab.Sources } else { Tab.Metadata } })
+        match m.tab {
+            .Sources => {
+                v.scroll("sources", ui.Box { h: .Fill, gap: 2.0 }) { mut v => for i in 0..m.items.len() { source(m, i, mut v) } }
+                if m.selected is .Some(i) { editor(m, i, mut v) }
+                if ear.OUTPUTS[m.output].binaural { render_modes(m, mut v, m.mode, INSIDE, |mode| Msg.Mode { mode }) }
+                if ear.OUTPUTS[m.output].binaural { slider(mut v, "head", "Turn your head", 0.0 - m.head, turned(m.head), -180.0, 180.0, INSIDE, |x| Msg.Head { yaw: 0.0 - x }) }
+            },
+            .Metadata => metadata(m, mut v),
+        }
+    }
+}
+
+/// The renderers there are for headphones, when there is a choice.
+priv fn render_modes(m: Model, mut v: ui.View<Msg>, chosen: ear.RenderMode, width: f32, choose: fn(ear.RenderMode) -> Msg) {
+    if m.modes.len() < 2 { return }
+    say(mut v, "modes-name", "Binaural render", 12.0, QUIET)
+    // The first has a short name
+    let first: f32 = 48.0
+    let others = m.modes.len() - 1
+    v.row("modes", ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..m.modes.len() {
+            let on = m.modes[i] == chosen
+            let style = v.style(ui.Style {
+                font: ui.Font.aligned(12.0, if on { ui.FACE_SEMIBOLD } else { 0u8 }, .Center), radius: 3.0, pad: ui.Insets.xy(0.0, 7.0)
+                bg: .Some(if on { ui.Color.from_rgb(RED, 1.0) } else { white(0.022) }), color: .Some(ui.Color.from_rgb(TEXT, 1.0))
+            })
+            v.button_box(m.modes[i].name(), m.modes[i].name(), .Fixed { pt: if i == 0 { first } else { (width - first) / others.to_f32() - 6.0 } }, .Fixed { pt: 30.0 }, style, choose(m.modes[i]))
+            v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        }
+    }
+}
+
+priv fn source(m: Model, i: u64, mut v: ui.View<Msg>) {
+    let picked = m.selected == .Some(i)
+    let channel = channels_of(m.items[i])[0]
+    let style = v.style(ui.Style { radius: 3.0, pad: ui.Insets.xy(8.0, 4.0), bg: .Some(white(if picked { 0.035 } else { 0.0 })), hover_bg: .Some(white(if picked { 0.05 } else { 0.015 })) })
+    v.row_ix(i, ui.Box { h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center, style }) { mut v =>
+        v.on_click(.Select { item: i })
+        v.describe_click_label(m.name_of(i))
+        let dot = v.style(ui.Style { corners: .Circle, bg: .Some(m.color_of(i)) })
+        v.rect("dot", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: dot })
+        say_in(mut v, "name", m.name_of(i), 13.0, if m.plays(channel) { TEXT } else { FAINT })
+        if !m.edits[i].is_empty() { say(mut v, "changed", "Changed", 11.0, 0xfca5a5) }
+        v.rect("apart", ui.Box { w: .Fixed { pt: 4.0 } })
+        let rail = v.style(ui.Style { corners: .Capsule, bg: .Some(white(0.03)), clip_children: true })
+        v.row("level", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 4.0 }, style: rail }) { mut v =>
+            let lit = v.style(ui.Style { corners: .Capsule, bg: .Some(m.color_of(i)) })
+            v.rect("lit", ui.Box { w: .Fixed { pt: (44.0 * m.now[i].level).to_f32() }, h: .Fill, style: lit })
+        }
+        letter(mut v, "mute", "M", "Mute", m.muted[channel], 0xfbbf24, .Mute { item: i })
+        letter(mut v, "solo", "S", "Solo", m.solo[channel], 0x5eead4, .Solo { item: i })
+    }
+}
+
+priv fn turned(yaw: f64) -> str {
+    let degrees = yaw.abs().round().to_u64()
+    if degrees == 0 { "Ahead" } else if yaw > 0.0 { "$degrees° left" } else { "$degrees° right" }
+}
+
+priv fn two(x: f64) -> str { std.text.fmt_f64_fixed(if x.abs() < 0.005 { 0.0 } else { x }, 2) }
+
+/// What can be changed about a source.
+priv fn editor(m: Model, i: u64, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { bg: .Some(white(0.012)), radius: 4.0, pad: ui.Insets.all(12.0) })
+    let width = INSIDE - 24.0
+    v.col("editor", ui.Box { gap: 6.0, style }) { mut v =>
+        v.row("title", ui.Box { align: .Center }) { mut v =>
+            say_in(mut v, "name", m.name_of(i), 13.0, TEXT, ui.FACE_SEMIBOLD)
+            if !m.edits[i].is_empty() { ui.kit.button(mut v, "restore", "Undo changes", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .Restore) }
+        }
+        if !m.scene[0].items[i].is_movable() {
+            say(mut v, "fixed", if m.scene[0].items[i] is .Hoa { .. } { "A sound field has no single place." } else { "The LFE channel has no place." }, 12.0, QUIET)
+            return
+        }
+        if m.moves(i) {
+            ui.kit.segments(mut v, "movement", ["Keep moving", "Hold still"], if m.edits[i].keep_movement { 0 } else { 1 }, width, .Dark, |x| Msg.KeepMovement { on: x == 0 })
+        }
+        if m.now[i].place is .Some(p) {
+            slider(mut v, "x", "Left to right", p.x, two(p.x), -1.0, 1.0, width, |x| Msg.Place { axis: 0, at: x })
+            slider(mut v, "y", "Back to front", p.y, two(p.y), -1.0, 1.0, width, |x| Msg.Place { axis: 1, at: x })
+            slider(mut v, "z", "Bottom to top", p.z, two(p.z), -1.0, 1.0, width, |x| Msg.Place { axis: 2, at: x })
+        } else {
+            say(mut v, "silent", "It has no place at this moment.", 12.0, QUIET)
+        }
+        // A bed channel has these once it is moved, which makes it an object
+        if m.items[i] is .Object { .. } {
+            let edit = m.edits[i]
+            slider(mut v, "gain", "Gain", if edit.gain <= 0.0 { QUIETEST } else { 20.0 * edit.gain.log10() }, decibels(edit.gain), QUIETEST, 12.0, width, |x| Msg.Gain { decibels: x })
+            slider(mut v, "size", "Size", edit.extent ?? m.now[i].size, two(edit.extent ?? m.now[i].size), 0.0, 1.0, width, |x| Msg.Size { to: x })
+            slider(mut v, "diffuse", "Diffuseness", edit.diffuse ?? m.now[i].diffuse, two(edit.diffuse ?? m.now[i].diffuse), 0.0, 1.0, width, |x| Msg.Diffuse { to: x })
+        }
+    }
+}
+
+/// The tree of the file's metadata, and what the chosen element says.
+priv fn metadata(m: Model, mut v: ui.View<Msg>) {
+    v.scroll("tree", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+        let lines = m.tree()
+        for i in 0..lines.len() {
+            let line = lines[i]
+            let picked = m.element == line.element
+            let style = v.style(ui.Style { radius: 3.0, bg: .Some(white(if picked { 0.035 } else { 0.0 })), hover_bg: .Some(white(if picked { 0.05 } else { 0.015 })) })
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 27.0 }, gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0 + line.depth.to_f32() * 12.0, top: 0.0, right: 8.0, bottom: 0.0 }, style }) { mut v =>
+                v.on_click(.Element { element: line.element })
+                v.describe_click_label("${line.kind} ${line.name}")
+                v.col("fold", ui.Box { w: .Fixed { pt: 10.0 } }) { mut v => if line.has_more { say(mut v, "sign", if m.is_unfolded(line.element) { "−" } else { "+" }, 12.0, QUIET) } }
+                v.col("of", ui.Box { w: .Fixed { pt: 8.0 + line.kind.len().to_f32() * 6.0 } }) { mut v => say_in(mut v, "kind", line.kind, 11.0, FAINT) }
+                say_in(mut v, "name", line.name, 12.0, TEXT)
+            }
+        }
+    }
+    let style = v.style(ui.Style { bg: .Some(white(0.012)), radius: 4.0, pad: ui.Insets.all(12.0) })
+    v.col("facts", ui.Box { gap: 5.0, style }) { mut v =>
+        let facts = m.facts(m.element)
+        for line in m.tree() { if line.element == m.element && line.id != "" { say_in(mut v, "id", line.id, 12.0, TEXT, ui.FACE_TABULAR_MONO) } }
+        for i in 0..facts.len() {
+            let (name, value) = facts[i].clone()
+            v.row_ix(i, ui.Box { gap: 8.0 }) { mut v =>
+                say_in(mut v, "name", name, 12.0, QUIET)
+                say_in(mut v, "value", value, 12.0, TEXT, 0, true)
+            }
+        }
+        if m.element == .File && m.scene[0].adm.tracks.is_empty() {
+            say(mut v, "plain", "Export it as ADM BW64 to add metadata.", 12.0, QUIET)
+        }
+    }
+    let xml = m.xml_of(m.element)
+    if !xml.is_empty() {
+        v.scroll("xml", ui.Box { h: .Fixed { pt: 230.0 }, style }) { mut v =>
+            for i in 0..xml.len() {
+                v.row_ix(i, ui.Box {}) { mut v => say_in(mut v, "text", xml[i], 10.5, QUIET, ui.FACE_MONO) }
+            }
+        }
+    }
+}
+
+priv fn transport(m: Model, mut v: ui.View<Msg>, width: f32) {
+    let style = sheet(mut v, 10.0)
+    let rate = m.info.sample_rate.to_f64()
+    let part = if m.info.length == 0 { 0.0 } else { m.position.to_f64() / m.info.length.to_f64() }
+    v.row("transport", ui.Box { h: .Fixed { pt: 58.0 }, gap: 12.0, align: .Center, style }) { mut v =>
+        let round = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.from_rgb(RED, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0xef4444, 1.0)) })
+        v.stack("play", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, style: round }) { mut v =>
+            v.on_click(.PlayOrPause)
+            v.describe_click_label(if m.playing { "Pause" } else { "Play" })
+            v.canvas_static("sign", ui.Size { w: 38.0, h: 38.0 }) { mut c =>
+                if m.playing {
+                    let bar = ui.canvas.StrokeStyle { width: 4.0, ink: white(1.0) }
+                    c.line(ui.canvas.Pt.new(14.5, 12.5), ui.canvas.Pt.new(14.5, 25.5), bar)
+                    c.line(ui.canvas.Pt.new(23.5, 12.5), ui.canvas.Pt.new(23.5, 25.5), bar)
+                } else {
+                    // Strokes from the left edge to the tip fill the triangle
+                    let edge = ui.canvas.StrokeStyle { width: 2.6, ink: white(1.0) }
+                    for i in 0..7u64 { c.line(ui.canvas.Pt.new(15.0, 12.5 + i.to_f32() * 13.0 / 6.0), ui.canvas.Pt.new(26.5, 19.0), edge) }
+                    c.line(ui.canvas.Pt.new(15.0, 12.5), ui.canvas.Pt.new(15.0, 25.5), edge)
+                }
+            }
+        }
+        v.col("time", ui.Box { w: .Fixed { pt: 40.0 } }) { mut v => say_in(mut v, "text", clock(m.position.to_f64() / rate), 13.0, TEXT, ui.FACE_TABULAR_MONO) }
+        let roomy = width > 560.0
+        let taken: f32 = 26.0 + 20.0 + 38.0 + 40.0 * 2.0 + 12.0 * 3.0 + (if roomy { 46.0 + 100.0 + 12.0 * 2.0 } else { 0.0 })
+        ui.kit.slider(mut v, "seek", "Position", part.to_f32(), ui.kit.SliderSpec { width: (width - taken).max(60.0) }, .Dark, |x| Msg.SeekTo { part: x.to_f64() })
+        v.col("length", ui.Box { w: .Fixed { pt: 40.0 } }) { mut v => say_in(mut v, "text", clock(m.info.length.to_f64() / rate), 13.0, QUIET, ui.FACE_TABULAR_MONO) }
+        if roomy {
+            v.col("volume-name", ui.Box { w: .Fixed { pt: 46.0 } }) { mut v => say_in(mut v, "text", "Volume", 12.0, QUIET, 0, true) }
+            ui.kit.slider(mut v, "volume", "Volume", m.volume.to_f32(), ui.kit.SliderSpec { width: 100.0 }, .Dark, |x| Msg.Volume { gain: x.to_f64() })
+        }
+    }
+}
+
+/// Which file to write, and how far it is.
+/// In front of everything. The dialog of Blood's kit has one width, too much for a phone.
+priv fn export_dialog(m: Model, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.56)) })
+    v.stack("export", ui.Box { w: .Fill, h: .Fill, style: shade }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("around", ui.Box { w: .Fill, h: .Fill, style: clear })
+        v.on_click(.HideExport)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let card = v.style(ui.Style {
+                overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x111110, 1.0)), border_w: 1.0, border: .Some(white(0.06)), radius: 4.0, pad: ui.Insets.all(20.0)
+            })
+            v.col("dialog", ui.Box { w: .Fixed { pt: (m.width.to_f32() - 24.0).min(420.0) }, h: .Hug, gap: 14.0, style: card }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .HideExport)
+                say(mut v, "title", "Export", 16.0, TEXT, ui.FACE_SEMIBOLD)
+                export_view(m, mut v)
+            }
+        }
+    }
+}
+
+priv fn export_view(m: Model, mut v: ui.View<Msg>) {
+    let busy = m.writing is .Busy { .. }
+    let width = (m.width.to_f32() - 64.0).min(380.0)
+    say(mut v, "format-name", "Format", 12.0, QUIET)
+    ui.kit.segments(mut v, "format", EXPORT_FORMATS, m.export_format, width, .Dark, |i| Msg.ExportFormat { format: i })
+    if m.export_format == 0 {
+        say(mut v, "adm-1", "The audio stays as it is.", 12.5, QUIET)
+        say(mut v, "adm-2", "The metadata gets your changes.", 12.5, QUIET)
+    } else {
+        say(mut v, "output-name", "Render to", 12.0, QUIET)
+        for row in 0..3u64 {
+            v.row_at("outputs", row, ui.Box { gap: 6.0 }) { mut v =>
+                for i in row * 4..std.num.min((row + 1) * 4, ear.OUTPUTS.len()) {
+                    let on = m.export_output == i
+                    let off = m.export_format == 3 && ear.OUTPUTS[i].channels() > 8
+                    let style = v.style(ui.Style {
+                        font: ui.Font.aligned(12.0, if on { ui.FACE_SEMIBOLD } else { 0u8 }, .Center), radius: 3.0, pad: ui.Insets.xy(0.0, 7.0), opacity: if off { 0.35 } else { 1.0 }
+                        bg: .Some(if on { ui.Color.from_rgb(RED, 1.0) } else { white(0.022) }), color: .Some(ui.Color.from_rgb(TEXT, 1.0))
+                    })
+                    v.button_box(ear.OUTPUTS[i].name, ear.OUTPUTS[i].name, .Fixed { pt: (width - 18.0) / 4.0 }, .Fixed { pt: 30.0 }, style, if off { Msg.ExportFormat { format: 3 } } else { Msg.ExportOutput { index: i } })
+                    v.describe(if off { ui.DISABLED } else if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                }
+            }
+        }
+        if ear.OUTPUTS[m.export_output].binaural { render_modes(m, mut v, m.export_mode, width, |mode| Msg.ExportMode { mode }) }
+        if m.export_format == 3 { say(mut v, "flac", "FLAC holds up to 8 channels.", 12.0, FAINT) }
+    }
+    match m.writing {
+        .No => {},
+        .Busy { done } => ui.kit.progress_bar(mut v, "progress", done.to_f32(), width, .Dark),
+        .Done { message } => say(mut v, "done", message, 12.5, 0x86efac),
+        .Failed { message } => say(mut v, "failed", message, 12.5, 0xfca5a5),
+    }
+    v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+        if busy {
+            small_button(mut v, "stop", "Stop", .Secondary, false, .StopExport)
+        } else {
+            small_button(mut v, "close", "Close", .Ghost, false, .HideExport)
+            small_button(mut v, "write", "Export", .Primary, false, .Export)
+        }
+    }
+}

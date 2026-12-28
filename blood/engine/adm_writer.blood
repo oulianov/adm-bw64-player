@@ -1,0 +1,370 @@
+// Writes ADM metadata: a file's own document with the listener's edits in it, or a new document for a file that has none.
+// Edits change as little as they can. Everything they do not touch stays as it is in the file, byte for byte.
+namespace ear
+
+/// The contents of a file's axml and chna chunks.
+pub struct AdmChunks {
+    pub axml: Vec<u8>
+    pub chna: Vec<u8>
+}
+
+/// What a new document says about the audio besides the scene.
+@derive(Copy)
+pub struct AudioFormat {
+    pub sample_rate: u64
+    pub bits: u64
+    /// Samples per channel.
+    pub length: u64
+}
+
+/// A bed for a new document: a pack of the common definitions, or channels of them in an order of their own.
+pub struct NewBed {
+    pub name: str
+    /// The pack, as a position in the list of `Adm`.
+    pub pack: Option<u64>
+    /// Its channel formats, as positions in the list of `Adm`, and the channel of the file for each, or None for silence.
+    pub formats: Vec<u64>
+    pub channels: Vec<Option<u64>>
+}
+
+pub struct NewObject {
+    pub name: str
+    /// Channel of the file, from 0.
+    pub channel: u64
+    pub blocks: Vec<Block>
+}
+
+priv const SILENT_UID: str = "ATU_00000000"
+
+priv fn hex(x: u64, width: u64) -> str { std.text.fmt_hex_u64(x, width) }
+
+/// A number with up to six decimals.
+priv fn decimal(x: f64) -> str {
+    let text = ""
+    std.text.push_f64_trimmed(mut text, if x.abs() < 5e-7 { 0.0 } else { x }, 6)
+    text
+}
+
+/// A time in ADM's form, hh:mm:ss.fffff.
+pub fn adm_time(seconds: f64) -> str {
+    let ticks = (seconds.max(0.0) * 100000.0).round().to_u64()
+    let total = ticks / 100000
+    "${padded(total / 3600, 2)}:${padded(total / 60 % 60, 2)}:${padded(total % 60, 2)}.${padded(ticks % 100000, 5)}"
+}
+
+/// A number with zeros in front.
+priv fn padded(x: u64, width: u64) -> str {
+    let digits = "$x"
+    while digits.len() < width { digits = "0$digits" }
+    digits
+}
+
+/// The elements of an object's block that say where it is.
+priv fn write_position(mut w: XmlWriter, m: ObjectMetadata) {
+    if m.cartesian {
+        w.leaf("cartesian", [], "1")
+        w.leaf("position", [("coordinate", "X")], decimal(m.cube.x))
+        w.leaf("position", [("coordinate", "Y")], decimal(m.cube.y))
+        w.leaf("position", [("coordinate", "Z")], decimal(m.cube.z))
+    } else {
+        w.leaf("position", [("coordinate", "azimuth")], decimal(m.polar.azimuth))
+        w.leaf("position", [("coordinate", "elevation")], decimal(m.polar.elevation))
+        w.leaf("position", [("coordinate", "distance")], decimal(m.polar.distance))
+    }
+}
+
+priv fn write_extent(mut w: XmlWriter, m: ObjectMetadata) {
+    w.leaf("width", [], decimal(m.width))
+    w.leaf("height", [], decimal(m.height))
+    w.leaf("depth", [], decimal(m.depth))
+}
+
+/// The blocks of an object, with times from the start of the audioObject. `number` is the hexadecimal part of the
+/// channel format's ID.
+priv fn write_blocks(mut w: XmlWriter, number: str, blocks: Vec<Block>) {
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        let attributes: Vec<(str, str)> = [("audioBlockFormatID", "AB_${number}_${hex(i + 1, 8)}")]
+        if b.start is .Some(start) {
+            // Each time is rounded by itself, so that blocks that touch still do
+            let from = (start * 100000.0).round()
+            let to = ((start + (b.duration ?? 0.0)) * 100000.0).round()
+            attributes.push(("rtime", adm_time(from / 100000.0)))
+            attributes.push(("duration", adm_time((to - from) / 100000.0)))
+        }
+        w.open("audioBlockFormat", attributes)
+        write_position(mut w, b.metadata)
+        if b.metadata.width != 0.0 || b.metadata.height != 0.0 || b.metadata.depth != 0.0 { write_extent(mut w, b.metadata) }
+        if b.metadata.gain != 1.0 { w.leaf("gain", [], decimal(b.metadata.gain)) }
+        if b.metadata.diffuse != 0.0 { w.leaf("diffuse", [], decimal(b.metadata.diffuse)) }
+        if b.interpolation is .Some(length) { w.leaf("jumpPosition", [("interpolationLength", decimal(length))], "1") }
+        w.close("audioBlockFormat")
+    }
+}
+
+/// The pack, channel, stream and track formats of an object. `number` is what their IDs end with.
+priv fn write_object_formats(mut w: XmlWriter, number: u64, name: str, blocks: Vec<Block>) {
+    let id = "0003${hex(number, 4)}"
+    let kind: Vec<(str, str)> = [("typeLabel", "0003"), ("typeDefinition", "Objects")]
+    w.open("audioPackFormat", [("audioPackFormatID", "AP_$id"), ("audioPackFormatName", name.clone()), kind[0].clone(), kind[1].clone()])
+    w.leaf("audioChannelFormatIDRef", [], "AC_$id")
+    w.close("audioPackFormat")
+    w.open("audioChannelFormat", [("audioChannelFormatID", "AC_$id"), ("audioChannelFormatName", name.clone()), kind[0].clone(), kind[1].clone()])
+    write_blocks(mut w, id, blocks)
+    w.close("audioChannelFormat")
+    w.open("audioStreamFormat", [("audioStreamFormatID", "AS_$id"), ("audioStreamFormatName", "PCM_$name"), ("formatLabel", "0001"), ("formatDefinition", "PCM")])
+    w.leaf("audioChannelFormatIDRef", [], "AC_$id")
+    w.leaf("audioTrackFormatIDRef", [], "AT_${id}_01")
+    w.close("audioStreamFormat")
+    w.open("audioTrackFormat", [("audioTrackFormatID", "AT_${id}_01"), ("audioTrackFormatName", "PCM_$name"), ("formatLabel", "0001"), ("formatDefinition", "PCM")])
+    w.leaf("audioStreamFormatIDRef", [], "AS_$id")
+    w.close("audioTrackFormat")
+}
+
+priv fn chna_of_rows(channels: u64, move rows: Vec<media.spatial.AudioId>) -> Vec<u8> fails { AdmError } {
+    let count = rows.len().to_u16()
+    media.spatial.write_chna(media.spatial.ChnaChunk { num_tracks: channels.to_u16(), num_uids: count, audio_ids: rows }) catch { _ => fail AdmError.Unsupported { message: "The metadata refers to more tracks than a file can have." } }
+}
+
+/// A new document with a programme of beds and objects. Its common definitions are those of `adm`.
+pub fn new_adm(adm: Adm, programme: str, beds: Vec<NewBed>, objects: Vec<NewObject>, channels: u64, format: AudioFormat) -> AdmChunks fails { AdmError } {
+    let length = format.length.to_f64() / format.sample_rate.to_f64()
+    let end = adm_time(length)
+    let w = XmlWriter { pretty: true }
+    w.text.push_bytes(std.bytes.of_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"))
+    w.open("ebuCoreMain", [("xmlns", "urn:ebu:metadata-schema:ebuCore_2016")])
+    w.open("coreMetadata", [])
+    w.open("format", [])
+    w.open("audioFormatExtended", [("version", "ITU-R_BS.2076-2")])
+    w.open("audioProgramme", [("audioProgrammeID", "APR_1001"), ("audioProgrammeName", programme.clone()), ("start", adm_time(0.0)), ("end", end.clone())])
+    w.leaf("audioContentIDRef", [], "ACO_1001")
+    w.close("audioProgramme")
+    w.open("audioContent", [("audioContentID", "ACO_1001"), ("audioContentName", programme.clone())])
+    for i in 0..beds.len() + objects.len() { w.leaf("audioObjectIDRef", [], "AO_${hex(0x1001 + i, 4)}") }
+    w.close("audioContent")
+
+    let rows: Vec<media.spatial.AudioId> = []
+    let times: Vec<(str, str)> = [("start", adm_time(0.0)), ("duration", end)]
+    for i in 0..beds.len() {
+        let pack = "AP_0001${hex(0x1001 + i, 4)}"
+        if beds[i].pack is .Some(at) { pack = adm.packs[at].header.id.clone() }
+        w.open("audioObject", [("audioObjectID", "AO_${hex(0x1001 + i, 4)}"), ("audioObjectName", beds[i].name.clone()), times[0].clone(), times[1].clone()])
+        w.leaf("audioPackFormatIDRef", [], pack)
+        for c in 0..beds[i].formats.len() {
+            let .Some(channel) = beds[i].channels[c] else {
+                w.leaf("audioTrackUIDRef", [], SILENT_UID)
+                continue
+            }
+            let uid = "ATU_${hex(channel + 1, 8)}"
+            w.leaf("audioTrackUIDRef", [], uid)
+            let id = adm.channels[beds[i].formats[c]].header.id.clone()
+            rows.push(media.spatial.AudioId { track_index: (channel + 1).to_u16(), uid, track_ref: "AT_${id[3..]}_01", pack_ref: pack.clone() })
+        }
+        w.close("audioObject")
+    }
+    for i in 0..objects.len() {
+        let number = 0x1001 + i
+        let uid = "ATU_${hex(objects[i].channel + 1, 8)}"
+        w.open("audioObject", [("audioObjectID", "AO_${hex(number + beds.len(), 4)}"), ("audioObjectName", objects[i].name.clone()), times[0].clone(), times[1].clone()])
+        w.leaf("audioPackFormatIDRef", [], "AP_0003${hex(number, 4)}")
+        w.leaf("audioTrackUIDRef", [], uid)
+        w.close("audioObject")
+        rows.push(media.spatial.AudioId { track_index: (objects[i].channel + 1).to_u16(), uid, track_ref: "AT_0003${hex(number, 4)}_01", pack_ref: "AP_0003${hex(number, 4)}" })
+    }
+
+    // A bed that is not a pack of the common definitions is a pack of its own, of channels that are
+    for i in 0..beds.len() {
+        if beds[i].pack.is_some() { continue }
+        w.open("audioPackFormat", [("audioPackFormatID", "AP_0001${hex(0x1001 + i, 4)}"), ("audioPackFormatName", beds[i].name.clone()), ("typeLabel", "0001"), ("typeDefinition", "DirectSpeakers")])
+        for c in beds[i].formats { w.leaf("audioChannelFormatIDRef", [], adm.channels[c].header.id) }
+        w.close("audioPackFormat")
+    }
+    for i in 0..objects.len() { write_object_formats(mut w, 0x1001 + i, objects[i].name, objects[i].blocks) }
+    for row in rows {
+        w.open("audioTrackUID", [("UID", row.uid.clone()), ("sampleRate", "${format.sample_rate}"), ("bitDepth", "${format.bits}")])
+        w.leaf("audioTrackFormatIDRef", [], row.track_ref)
+        w.leaf("audioPackFormatIDRef", [], row.pack_ref)
+        w.close("audioTrackUID")
+    }
+    w.close("audioFormatExtended")
+    w.close("format")
+    w.close("coreMetadata")
+    w.close("ebuCoreMain")
+    AdmChunks { axml: std.bytes.Bytes.into_vec(w.text), chna: chna_of_rows(channels, rows)? }
+}
+
+/// The scene's metadata with the edits in it. `chna` is the file's own chunk.
+pub fn Scene.edited_adm(s: Scene, edits: Vec<Edit>, chna: [u8], format: AudioFormat) -> AdmChunks fails { AdmError } {
+    if s.adm.tracks.is_empty() { return s.adm_for_plain_wave(edits, format)? }
+    let t = s.adm.xml
+    let changes = XmlChanges {}
+    let rows: Vec<media.spatial.AudioId> = []
+    if chna.is_empty() {
+        for track in s.adm.tracks {
+            let channel_ref = track.channel_ref.clone() ?? ""
+            let track_ref = track.track_ref.clone() ?? "${channel_ref}_00"
+            let pack_ref = track.pack_ref.clone() ?? ""
+            rows.push(media.spatial.AudioId { track_index: (track.number ?? 0).to_u16(), uid: track.header.id.clone(), track_ref, pack_ref })
+        }
+    } else {
+        let table = media.spatial.parse_chna(chna, media.core.Limits { max_channels: 0xffff }) catch { _ => fail AdmError.Invalid { message: "The chna chunk is damaged." } }
+        rows = table.audio_ids.clone()
+    }
+    let next_object: u64 = 0x1001
+    let next_format: u64 = 0x1001
+
+    for i in 0..s.items.len() {
+        let item = s.items[i]
+        if edits[i].is_empty() || !item.is_movable() { continue }
+        let origin = s.origins[i]
+        let c = origin.channels[0]
+        let channel = s.adm.channels[c]
+        let blocks: Vec<Block> = []
+        let is_bed = false
+        match item {
+            .Bed { .. } => {
+                let .Object { blocks: moved, .. } = edits[i].apply(item) else { continue }
+                blocks = moved
+                is_bed = true
+            },
+            _ => {
+                let users: u64 = 0
+                for other in s.origins { if other.channels.contains(c) { users += 1 } }
+                if users == 1 && channel.header.node != NO_NODE {
+                    change_blocks(mut changes, t, channel.blocks, edits[i])
+                    continue
+                }
+                // Several sounds move by the same metadata, so this one gets its own
+                for b in channel.blocks {
+                    let interpolation: Option<f64> = if b.jump { .Some(b.interpolation ?? 0.0) } else { .None }
+                    blocks.push(Block { metadata: edits[i].apply_to(b.metadata), start: b.start, duration: b.duration, interpolation })
+                }
+            },
+        }
+
+        // The sound leaves the audioObject it is in for a new one of its own
+        let .Some(from) = origin.object else { fail AdmError.Unsupported { message: "The channels of a file without audioObjects cannot be moved in its metadata." } }
+        let old = s.adm.objects[from]
+        let track = s.adm.tracks[origin.tracks[0]]
+        let uid = track.header.id.clone()
+        while s.adm.has("AO_${hex(next_object, 4)}") { next_object += 1 }
+        while s.adm.has("AP_0003${hex(next_format, 4)}") || s.adm.has("AC_0003${hex(next_format, 4)}") || s.adm.has("AS_0003${hex(next_format, 4)}") || s.adm.has("AT_0003${hex(next_format, 4)}_01") { next_format += 1 }
+        let object_id = "AO_${hex(next_object, 4)}"
+        let pack_id = "AP_0003${hex(next_format, 4)}"
+        let track_id = "AT_0003${hex(next_format, 4)}_01"
+        let name = channel.header.name.clone()
+        let w = XmlWriter { prefix: t.prefix_of(old.header.node) }
+
+        let attributes: Vec<(str, str)> = [("audioObjectID", object_id.clone()), ("audioObjectName", name.clone())]
+        if !is_bed {
+            if t.attribute(old.header.node, "start") is .Some(start) { attributes.push(("start", start)) }
+            if t.attribute(old.header.node, "duration") is .Some(duration) { attributes.push(("duration", duration)) }
+        }
+        w.open("audioObject", attributes)
+        w.leaf("audioPackFormatIDRef", [], pack_id)
+        w.leaf("audioTrackUIDRef", [], uid)
+        if !is_bed && old.gain != 1.0 { w.leaf("gain", [], decimal(old.gain)) }
+        if !is_bed && old.mute { w.leaf("mute", [], "1") }
+        w.close("audioObject")
+        write_object_formats(mut w, next_format, name, blocks)
+        let whole = t.parent(old.header.node)
+        changes.append(t, whole, w.text.view_of())
+
+        // Whatever plays the old object plays the new one too, and silence takes the sound's place in the old one
+        for holder in s.adm.contents { add_reference(mut changes, t, holder.header.node, old.header.id, object_id) }
+        for holder in s.adm.objects { add_reference(mut changes, t, holder.header.node, old.header.id, object_id) }
+        let at = t.child(old.header.node)
+        while at != NO_NODE {
+            if t.named(at, "audioTrackUIDRef") && std.text.eq_ignore_ascii_case(t.value(at), uid) {
+                let (_, start, end, _) = t.span(at)
+                changes.replace(start, end, std.bytes.of_str(SILENT_UID))
+            }
+            at = t.next(at)
+        }
+        if track.header.node != NO_NODE {
+            let r = XmlWriter { prefix: t.prefix_of(track.header.node) }
+            r.leaf("audioTrackFormatIDRef", [], track_id)
+            r.leaf("audioPackFormatIDRef", [], pack_id)
+            changes.replace_children(t, track.header.node, ["audioTrackFormatIDRef", "audioChannelFormatIDRef", "audioPackFormatIDRef"], r.text.view_of())
+        }
+        for row in mut rows {
+            if std.text.eq_ignore_ascii_case(row.uid.trim(), uid) {
+                row.track_ref = track_id.clone()
+                row.pack_ref = pack_id.clone()
+            }
+        }
+        next_object += 1
+        next_format += 1
+    }
+    AdmChunks { axml: changes.apply(t.text), chna: chna_of_rows(s.channels, rows)? }
+}
+
+pub fn Adm.has(a: Adm, id: str) -> bool { a.ids.contains(std.text.ascii_lower_str(id)) }
+
+/// Put a reference to a new object after those to an old one.
+priv fn add_reference(mut changes: XmlChanges, t: XmlTree, holder: u32, old: str, new: str) {
+    if holder == NO_NODE { return }
+    let at = t.child(holder)
+    while at != NO_NODE {
+        if t.named(at, "audioObjectIDRef") && std.text.eq_ignore_ascii_case(t.value(at), old) {
+            let (_, _, _, end) = t.span(at)
+            let w = XmlWriter { prefix: t.prefix_of(at) }
+            w.leaf("audioObjectIDRef", [], new)
+            changes.replace(end, end, w.text.view_of())
+        }
+        at = t.next(at)
+    }
+}
+
+/// Write what an edit changes into the blocks of an object.
+priv fn change_blocks(mut changes: XmlChanges, t: XmlTree, blocks: Vec<AdmBlock>, edit: Edit) {
+    for b in blocks {
+        let m = edit.apply_to(b.metadata)
+        let prefix = t.prefix_of(b.node)
+        if edit.position.is_some() {
+            let w = XmlWriter { prefix: prefix.clone() }
+            write_position(mut w, m)
+            changes.replace_children(t, b.node, ["cartesian", "position"], w.text.view_of())
+        }
+        if edit.extent.is_some() {
+            let w = XmlWriter { prefix: prefix.clone() }
+            write_extent(mut w, m)
+            changes.replace_children(t, b.node, ["width", "height", "depth"], w.text.view_of())
+        }
+        if edit.gain != 1.0 {
+            let w = XmlWriter { prefix: prefix.clone() }
+            w.leaf("gain", [], decimal(m.gain))
+            changes.replace_children(t, b.node, ["gain"], w.text.view_of())
+        }
+        if edit.diffuse.is_some() {
+            let w = XmlWriter { prefix: prefix.clone() }
+            w.leaf("diffuse", [], decimal(m.diffuse))
+            changes.replace_children(t, b.node, ["diffuse"], w.text.view_of())
+        }
+    }
+}
+
+/// Metadata for a multichannel WAVE that has none: a bed of its loudspeaker channels, and objects of those that were
+/// moved.
+pub fn Scene.adm_for_plain_wave(s: Scene, edits: Vec<Edit>, format: AudioFormat) -> AdmChunks fails { AdmError } {
+    let bed = NewBed { name: "Bed", pack: s.origins[0].pack, formats: [], channels: [] }
+    if bed.pack is .Some(at) {
+        bed.formats = s.adm.packs[at].channels.clone()
+    } else {
+        for origin in s.origins { bed.formats.push(origin.channels[0]) }
+    }
+    bed.channels = Vec.filled(bed.formats.len(), .None)
+    let objects: Vec<NewObject> = []
+    for i in 0..s.items.len() {
+        match edits[i].apply(s.items[i]) {
+            .Object { channel, blocks } => objects.push(NewObject { name: s.names[channel].clone(), channel, blocks }),
+            .Bed { channel, .. } => {
+                for c in 0..bed.formats.len() {
+                    if bed.formats[c] == s.origins[i].channels[0] { bed.channels[c] = .Some(channel) }
+                }
+            },
+            .Hoa { .. } => {},
+        }
+    }
+    new_adm(s.adm, "Programme", [bed], objects, s.channels, format)?
+}

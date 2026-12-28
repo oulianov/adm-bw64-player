@@ -1,0 +1,81 @@
+// What is rendered to: headphones, or a loudspeaker layout with its channels in the order of a WAVE file.
+namespace ear
+
+/// Something to render to.
+pub struct Output {
+    /// "Binaural", "Stereo", or the numbers of main, LFE and height loudspeakers, such as "5.1.2".
+    pub name: str
+    pub binaural: bool = false
+    /// The BS.2051 layout that renders it.
+    layout: str
+    /// Loudspeakers added to that layout from 22.2: 7.1.2 and layouts with wide loudspeakers are not in BS.2051. Like in
+    /// the EAR Production Suite, the heights of 7.1.2 are those at the sides, where the common definitions put them.
+    extra: str = ""
+    /// The loudspeaker of each channel, in the order of the channels.
+    pub speakers: str
+    /// A name for each channel.
+    pub labels: str
+    /// The WAVE channel mask, or 0 when it cannot describe the layout.
+    pub mask: u32 = 0
+}
+
+/// Everything that can be rendered to, binaural first, then from the smallest layout to the largest.
+pub const OUTPUTS: [Output; 11] = [
+    Output { name: "Binaural", binaural: true, layout: "0+2+0", speakers: "M+030 M-030", labels: "L R", mask: 0x3 }
+    Output { name: "Stereo", layout: "0+2+0", speakers: "M+030 M-030", labels: "L R", mask: 0x3 }
+    Output { name: "5.1", layout: "0+5+0", speakers: "M+030 M-030 M+000 LFE1 M+110 M-110", labels: "L R C LFE Ls Rs", mask: 0x3f }
+    Output { name: "7.1", layout: "0+7+0", speakers: "M+030 M-030 M+000 LFE1 M+135 M-135 M+090 M-090", labels: "L R C LFE Lrs Rrs Lss Rss", mask: 0x63f }
+    Output { name: "5.1.2", layout: "2+5+0", speakers: "M+030 M-030 M+000 LFE1 M+110 M-110 U+030 U-030", labels: "L R C LFE Ls Rs Ltf Rtf", mask: 0x503f }
+    Output { name: "5.1.4", layout: "4+5+0", speakers: "M+030 M-030 M+000 LFE1 M+110 M-110 U+030 U-030 U+110 U-110", labels: "L R C LFE Ls Rs Ltf Rtf Ltr Rtr", mask: 0x2d03f }
+    Output { name: "7.1.2", layout: "0+7+0", extra: "U+090 U-090", speakers: "M+030 M-030 M+000 LFE1 M+135 M-135 M+090 M-090 U+090 U-090", labels: "L R C LFE Lrs Rrs Lss Rss Lts Rts", mask: 0x563f }
+    Output { name: "7.1.4", layout: "4+7+0", speakers: "M+030 M-030 M+000 LFE1 M+135 M-135 M+090 M-090 U+045 U-045 U+135 U-135", labels: "L R C LFE Lrs Rrs Lss Rss Ltf Rtf Ltr Rtr", mask: 0x2d63f }
+    Output { name: "9.1.4", layout: "4+7+0", extra: "M+060 M-060", speakers: "M+030 M-030 M+000 LFE1 M+135 M-135 M+060 M-060 M+090 M-090 U+045 U-045 U+135 U-135", labels: "L R C LFE Lrs Rrs Lw Rw Lss Rss Ltf Rtf Ltr Rtr" }
+    Output { name: "9.1.6", layout: "4+7+0", extra: "M+060 M-060 U+090 U-090", speakers: "M+030 M-030 M+000 LFE1 M+135 M-135 M+060 M-060 M+090 M-090 U+045 U-045 U+090 U-090 U+135 U-135", labels: "L R C LFE Lrs Rrs Lw Rw Lss Rss Ltf Rtf Lts Rts Ltr Rtr" }
+    Output { name: "22.2", layout: "9+10+3", speakers: "M+060 M-060 M+000 LFE1 M+135 M-135 M+030 M-030 M+180 LFE2 M+090 M-090 U+045 U-045 U+000 T+000 U+135 U-135 U+090 U-090 U+180 B+000 B+045 B-045", labels: "FL FR FC LFE1 BL BR FLc FRc BC LFE2 SiL SiR TpFL TpFR TpFC TpC TpBL TpBR TpSiL TpSiR TpBC BtFC BtFL BtFR" }
+]
+
+/// The output with this name.
+pub fn Output.named(name: str) -> Option<Output> {
+    for o in OUTPUTS {
+        if o.name == name { return .Some(o.clone()) }
+    }
+    .None
+}
+
+pub fn Output.channels(o: Output) -> u64 { o.speakers.count(" ") + 1 }
+
+/// The layout to render with.
+pub fn Output.ear_layout(o: Output) -> Layout {
+    let layout = Layout.named(o.layout) ?? Layout { name: "", speakers: [] }
+    if o.extra == "" { return layout }
+    let source = Layout.named("9+10+3") ?? Layout { name: "", speakers: [] }
+    for name in o.extra.split(" ") {
+        if source.index_of(name) is .Some(at) { layout.speakers.push(source.speakers[at].clone()) }
+    }
+    layout.name = o.name.clone()
+    layout
+}
+
+/// For each channel, the channel of the layout that feeds it.
+pub fn Output.routing(o: Output, layout: Layout) -> Vec<u64> {
+    let routing: Vec<u64> = []
+    for name in o.speakers.split(" ") { routing.push(layout.index_of(name) ?? 0) }
+    routing
+}
+
+/// What each channel adds to the left and to the right of a device that has only these two: the front pair as it is, the
+/// others 3 dB down on their side, or on both when they are in the middle, and nothing of the LFE.
+pub fn Output.fold(o: Output) -> Vec<[f32; 2]> {
+    let gains: Vec<[f32; 2]> = []
+    let half: f32 = 0.70710677
+    for name in o.speakers.split(" ") {
+        gains.push(
+            if name.starts_with("LFE") { [0.0, 0.0] }
+            else if gains.len() < 2 { if gains.is_empty() { [1.0, 0.0] } else { [0.0, 1.0] } }
+            else if name.ends_with("+000") || name.ends_with("+180") { [half, half] }
+            else if name.contains("+") { [half, 0.0] }
+            else { [0.0, half] }
+        )
+    }
+    gains
+}

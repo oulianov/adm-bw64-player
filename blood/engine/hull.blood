@@ -1,0 +1,54 @@
+// Port of libear src/common/convex_hull.cpp.
+namespace ear
+
+/// The facets of the convex hull of some points, each a rising list of the indices of its corners. A brute-force search
+/// that is only good for a few dozen points, none of them in line with two others.
+priv fn convex_hull_facets(points: Vec<Vec3>) -> Vec<Vec<u64>> fails { Error } {
+    let tolerance = 1e-5
+    // The mean of the points is inside the hull
+    let inside = ORIGIN
+    for p in points { inside = inside.add(p) }
+    inside = inside.divided(points.len().to_f64())
+
+    // A triangle is on the hull when all points are on the same side of its plane as the inside point. Triangles on the
+    // same plane are parts of the same facet.
+    let facets: Vec<Vec<u64>> = []
+    let normals: Vec<Vec3> = []
+    for i in 0..points.len() {
+        for j in (i + 1)..points.len() {
+            for k in (j + 1)..points.len() {
+                let normal = points[j].sub(points[i]).cross(points[k].sub(points[i]))
+                if normal.dot(normal) <= tolerance { fail Error.UnsupportedLayout }
+                normal = normal.normalized()
+                let side = normal.dot(inside.sub(points[i]))
+                if side.abs() < tolerance { continue }
+                if !points.view_of().all({ p => if side > 0.0 { normal.dot(p.sub(points[i])) > 0.0 - tolerance } else { normal.dot(p.sub(points[i])) < tolerance } }) { continue }
+
+                let facet = facets.len()
+                for f in 0..facets.len() {
+                    let across = normals[f].cross(normal)
+                    let least = facets[f][0]
+                    if points[i].sub(points[least]).dot(normals[f]).abs() < tolerance && across.dot(across) < tolerance {
+                        facet = f
+                        break
+                    }
+                }
+                if facet == facets.len() {
+                    facets.push([])
+                    normals.push(normal)
+                }
+                insert_sorted(mut facets[facet], i)
+                insert_sorted(mut facets[facet], j)
+                insert_sorted(mut facets[facet], k)
+            }
+        }
+    }
+    facets
+}
+
+/// Add a number to a rising list, unless it is there.
+priv fn insert_sorted(mut list: Vec<u64>, x: u64) {
+    if list.contains(x) { return }
+    list.push(x)
+    list.sort()
+}

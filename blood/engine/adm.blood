@@ -1,0 +1,547 @@
+// The ADM document of a file, merged with the common definitions and the chna chunk as the reference renderer builds it
+// (ear.fileio.adm): the same elements, attributes, defaults and checks, for the parts the renderer uses. Elements are
+// found by local name whatever their namespace, and unknown ones are skipped.
+namespace ear
+
+/// The typeDefinition of a pack or channel format.
+@derive(Copy, Eq, Show)
+pub enum AdmType { DirectSpeakers, Matrix, Objects, Hoa, Binaural }
+
+/// What top-level ADM elements have in common. References between elements are positions in the lists of `Adm`.
+pub struct AdmHeader {
+    pub id: str
+    pub name: str = ""
+    /// The element in the file's XML, or `NO_NODE` for a common definition or one only the chna chunk mentions.
+    pub node: u32 = NO_NODE
+    /// Whether the element comes from the BS.2094 common definitions instead of the file.
+    pub common: bool = false
+}
+
+pub struct AdmProgramme {
+    pub header: AdmHeader
+    pub contents: Vec<u64> = []
+    priv content_refs: Vec<str>
+}
+
+pub struct AdmContent {
+    pub header: AdmHeader
+    pub objects: Vec<u64> = []
+    priv object_refs: Vec<str>
+}
+
+pub struct AdmObject {
+    pub header: AdmHeader
+    pub start: Option<f64>
+    pub duration: Option<f64>
+    /// Linear gain of the object itself (BS.2076-2).
+    pub gain: f64
+    pub mute: bool
+    pub packs: Vec<u64> = []
+    pub objects: Vec<u64> = []
+    pub complementary: Vec<u64> = []
+    /// None is a silent track (ATU_00000000).
+    pub tracks: Vec<Option<u64>> = []
+    priv pack_refs: Vec<str>
+    priv object_refs: Vec<str>
+    priv complementary_refs: Vec<str>
+    priv track_refs: Vec<str>
+}
+
+/// What an HOA pack or channel may say about its normalization and distance.
+pub struct HoaParameters {
+    pub normalization: Option<str> = .None
+    pub reference_distance: Option<f64> = .None
+    pub screen_ref: Option<bool> = .None
+}
+
+pub struct AdmPack {
+    pub header: AdmHeader
+    pub kind: AdmType
+    pub channels: Vec<u64> = []
+    pub packs: Vec<u64> = []
+    pub hoa: HoaParameters
+    priv channel_refs: Vec<str>
+    priv pack_refs: Vec<str>
+}
+
+/// An audioBlockFormat of an object. Its times are in seconds from the start of the audioObject.
+@derive(Copy)
+pub struct AdmBlock {
+    pub node: u32
+    pub start: Option<f64>
+    pub duration: Option<f64>
+    pub metadata: ObjectMetadata
+    pub jump: bool
+    pub interpolation: Option<f64>
+}
+
+pub struct AdmChannel {
+    pub header: AdmHeader
+    pub kind: AdmType
+    /// Blocks of an Objects channel, in order of time.
+    pub blocks: Vec<AdmBlock> = []
+    /// Labels and position of a DirectSpeakers channel, from its first block.
+    pub speaker: SpeakerMetadata = SpeakerMetadata {}
+    pub hoa: HoaParameters = HoaParameters {}
+    /// Order and degree of an HOA channel.
+    pub order: Option<i64> = .None
+    pub degree: Option<i64> = .None
+    priv has_equation: bool = false
+    priv block_count: u64 = 0
+    /// Times of the first block of a channel that does not move
+    priv start: Option<f64> = .None
+    priv duration: Option<f64> = .None
+}
+
+pub struct AdmStream {
+    pub header: AdmHeader
+    pub channel: Option<u64> = .None
+    priv channel_ref: Option<str>
+    priv track_refs: Vec<str>
+}
+
+pub struct AdmTrackFormat {
+    pub header: AdmHeader
+    pub stream: Option<u64> = .None
+    priv stream_ref: Option<str>
+}
+
+pub struct AdmTrack {
+    pub header: AdmHeader
+    /// One-based number of the track in the file, from the chna chunk.
+    pub number: Option<u64> = .None
+    pub track_format: Option<u64> = .None
+    pub pack: Option<u64> = .None
+    /// The channel format the track carries, directly or through its track and stream formats.
+    pub channel: Option<u64> = .None
+    pub track_ref: Option<str> = .None
+    pub channel_ref: Option<str> = .None
+    pub pack_ref: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum AdmKind { Programme, Content, Object, Pack, Channel, Stream, TrackFormat, Track }
+
+@derive(Copy)
+priv struct Place { kind: AdmKind, index: u64, common: bool }
+
+/// The elements of each type in document order, those of the common definitions first.
+pub struct Adm {
+    /// The file's own document.
+    pub xml: XmlTree
+    pub programmes: Vec<AdmProgramme> = []
+    pub contents: Vec<AdmContent> = []
+    pub objects: Vec<AdmObject> = []
+    pub packs: Vec<AdmPack> = []
+    pub channels: Vec<AdmChannel> = []
+    pub streams: Vec<AdmStream> = []
+    pub track_formats: Vec<AdmTrackFormat> = []
+    pub tracks: Vec<AdmTrack> = []
+    // IDs in lower case, as they are compared without regard to case
+    priv ids: Map<str, Place> = Map.new()
+}
+
+/// Build the document from the contents of the axml and chna chunks, either of which may be missing (empty), and the
+/// BS.2094 common definitions.
+pub fn Adm.load(axml: [u8], chna: [u8], common_definitions: [u8]) -> Adm fails { AdmError } {
+    let adm = Adm { xml: XmlTree.empty() }
+    adm.read(XmlTree.parse(common_definitions)?, true)?
+    if !axml.is_empty() {
+        let tree = XmlTree.parse(axml)?
+        adm.read(tree, false)?
+        adm.xml = tree
+    }
+    if chna.is_empty() { adm.guess_track_numbers()? } else { adm.apply_chna(chna)? }
+    adm.resolve()?
+    adm
+}
+
+/// Where a new element goes in its list: at the end, or in place of the common definition with the same ID.
+pub fn Adm.place(mut a: Adm, header: AdmHeader, kind: AdmKind, count: u64) -> u64 fails { AdmError } {
+    let key = std.text.ascii_lower_str(header.id)
+    let index = count
+    if a.ids.get_cloned(key) is .Some(existing) {
+        if !existing.common || header.common || existing.kind != kind { fail AdmError.Invalid { message: "Duplicate ADM elements with ID ${header.id}." } }
+        index = existing.index
+    }
+    a.ids.insert(key, Place { kind, index, common: header.common })
+    index
+}
+
+/// Add an element to its list, or replace the common definition it stands in for.
+priv fn put<T>(mut list: Vec<T>, index: u64, move element: T) {
+    if index == list.len() { list.push(element) } else { list[index] = element }
+}
+
+/// Add every ADM element of a document.
+pub fn Adm.read(mut a: Adm, t: XmlTree, common: bool) fails { AdmError } {
+    for i in 0..t.len() {
+        let node = i.to_u32()
+        let kind = t.name(node)
+        if !kind.starts_with("audio") { continue }
+        if kind == "audioProgramme" {
+            let header = t.header(node, "audioProgrammeID", "audioProgrammeName", common)?
+            let at = a.place(header, .Programme, a.programmes.len())?
+            put(mut a.programmes, at, AdmProgramme { header, content_refs: t.references(node, "audioContentIDRef") })
+        } else if kind == "audioContent" {
+            let header = t.header(node, "audioContentID", "audioContentName", common)?
+            let at = a.place(header, .Content, a.contents.len())?
+            put(mut a.contents, at, AdmContent { header, object_refs: t.references(node, "audioObjectIDRef") })
+        } else if kind == "audioObject" {
+            let header = t.header(node, "audioObjectID", "audioObjectName", common)?
+            let at = a.place(header, .Object, a.objects.len())?
+            put(mut a.objects, at, AdmObject {
+                header, start: t.time_of(node, "start")?, duration: t.time_of(node, "duration")?
+                gain: t.gain_of(node)?, mute: t.flag_of(node, "mute")? ?? false
+                pack_refs: t.references(node, "audioPackFormatIDRef"), object_refs: t.references(node, "audioObjectIDRef")
+                complementary_refs: t.references(node, "audioComplementaryObjectIDRef"), track_refs: t.references(node, "audioTrackUIDRef")
+            })
+        } else if kind == "audioPackFormat" {
+            let header = t.header(node, "audioPackFormatID", "audioPackFormatName", common)?
+            let at = a.place(header, .Pack, a.packs.len())?
+            put(mut a.packs, at, AdmPack {
+                header, kind: t.type_of(node)?, hoa: t.hoa_parameters(node)?
+                channel_refs: t.references(node, "audioChannelFormatIDRef"), pack_refs: t.references(node, "audioPackFormatIDRef")
+            })
+        } else if kind == "audioChannelFormat" {
+            let channel = t.channel_format(node, common)?
+            let at = a.place(channel.header, .Channel, a.channels.len())?
+            put(mut a.channels, at, channel)
+        } else if kind == "audioStreamFormat" {
+            let header = t.header(node, "audioStreamFormatID", "audioStreamFormatName", common)?
+            let at = a.place(header, .Stream, a.streams.len())?
+            put(mut a.streams, at, AdmStream { header, channel_ref: t.text_of(node, "audioChannelFormatIDRef")?, track_refs: t.references(node, "audioTrackFormatIDRef") })
+        } else if kind == "audioTrackFormat" {
+            let header = t.header(node, "audioTrackFormatID", "audioTrackFormatName", common)?
+            let at = a.place(header, .TrackFormat, a.track_formats.len())?
+            put(mut a.track_formats, at, AdmTrackFormat { header, stream_ref: t.text_of(node, "audioStreamFormatIDRef")? })
+        } else if kind == "audioTrackUID" {
+            let header = t.header(node, "UID", "", common)?
+            let at = a.place(header, .Track, a.tracks.len())?
+            put(mut a.tracks, at, AdmTrack {
+                header, track_ref: t.text_of(node, "audioTrackFormatIDRef")?
+                channel_ref: t.text_of(node, "audioChannelFormatIDRef")?, pack_ref: t.text_of(node, "audioPackFormatIDRef")?
+            })
+        }
+    }
+}
+
+pub fn XmlTree.header(t: XmlTree, node: u32, id: str, name: str, common: bool) -> AdmHeader fails { AdmError } {
+    AdmHeader { id: t.required(node, id)?, name: t.attribute(node, name) ?? "", node: if common { NO_NODE } else { node }, common }
+}
+
+pub fn XmlTree.type_of(t: XmlTree, node: u32) -> AdmType fails { AdmError } {
+    let found: Option<AdmType> = .None
+    if t.attribute(node, "typeDefinition") is .Some(definition) {
+        found = .Some(match definition {
+            "DirectSpeakers" => AdmType.DirectSpeakers,
+            "Matrix" => AdmType.Matrix,
+            "Objects" => AdmType.Objects,
+            "HOA" => AdmType.Hoa,
+            "Binaural" => AdmType.Binaural,
+            _ => fail t.error(node, "unknown typeDefinition $definition"),
+        })
+    }
+    if t.attribute(node, "typeLabel") is .Some(label) {
+        let value = std.num.parse_u64_radix(label, 16) catch { _ => 0 }
+        let labelled = match value {
+            1 => AdmType.DirectSpeakers,
+            2 => AdmType.Matrix,
+            3 => AdmType.Objects,
+            4 => AdmType.Hoa,
+            5 => AdmType.Binaural,
+            _ => fail t.error(node, "unknown typeLabel $label"),
+        }
+        if found is .Some(definition) && definition != labelled { fail t.error(node, "typeLabel $label does not match the typeDefinition") }
+        found = .Some(labelled)
+    }
+    let .Some(kind) = found else { fail t.error(node, "missing typeDefinition or typeLabel") }
+    kind
+}
+
+pub fn XmlTree.hoa_parameters(t: XmlTree, node: u32) -> HoaParameters fails { AdmError } {
+    HoaParameters { normalization: t.text_of(node, "normalization")?, reference_distance: t.number_of(node, "nfcRefDist")?, screen_ref: t.flag_of(node, "screenRef")? }
+}
+
+pub fn XmlTree.channel_format(t: XmlTree, node: u32, common: bool) -> AdmChannel fails { AdmError } {
+    let channel = AdmChannel { header: t.header(node, "audioChannelFormatID", "audioChannelFormatName", common)?, kind: t.type_of(node)? }
+    let low_pass: Option<f64> = .None
+    let high_pass: Option<f64> = .None
+    // The first block in order of time, which is the one that counts for channels that do not move
+    let first = NO_NODE
+    let at = t.child(node)
+    while at != NO_NODE {
+        if t.named(at, "frequency") {
+            let kind = t.required(at, "typeDefinition")?
+            if kind != "lowPass" && kind != "highPass" { fail t.error(at, "the type must be lowPass or highPass, not $kind") }
+            if (if kind == "lowPass" { low_pass.is_some() } else { high_pass.is_some() }) { fail t.error(at, "more than one $kind frequency") }
+            let value = t.number(at, t.value(at))?
+            if kind == "lowPass" { low_pass = .Some(value) } else { high_pass = .Some(value) }
+        } else if t.named(at, "audioBlockFormat") {
+            channel.block_count += 1
+            let start = t.time_of(at, "rtime")?
+            let duration = t.time_of(at, "duration")?
+            if start.is_some() && duration is .None { fail t.error(at, "rtime and duration must be used together") }
+            // The first block of an object often has no rtime
+            if duration.is_some() && start is .None { start = .Some(0.0) }
+            let _ = t.required(at, "audioBlockFormatID")?
+            if channel.kind == .Objects {
+                channel.blocks.push(t.object_block(at, start, duration)?)
+            } else if first == NO_NODE || before((start, duration), (channel.start, channel.duration)) {
+                first = at
+                channel.start = start
+                channel.duration = duration
+            }
+        }
+        at = t.next(at)
+    }
+    if channel.block_count == 0 { fail t.error(node, "no audioBlockFormat") }
+
+    // Blocks are used in order of time, with the reference's sort key
+    let ordered = true
+    for i in 1..channel.blocks.len() {
+        if before((channel.blocks[i].start, channel.blocks[i].duration), (channel.blocks[i - 1].start, channel.blocks[i - 1].duration)) { ordered = false }
+    }
+    if !ordered {
+        channel.blocks.sort_by(|x: AdmBlock, y: AdmBlock| {
+            if before((x.start, x.duration), (y.start, y.duration)) { std.Ordering.Less }
+            else if before((y.start, y.duration), (x.start, x.duration)) { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        })
+    }
+
+    if channel.kind == .DirectSpeakers {
+        channel.speaker = SpeakerMetadata { labels: t.references(first, "speakerLabel"), position: t.speaker_position(first)? }
+    } else if channel.kind == .Hoa {
+        channel.hoa = t.hoa_parameters(first)?
+        channel.order = t.integer_of(first, "order")?
+        channel.degree = t.integer_of(first, "degree")?
+        channel.has_equation = t.single(first, "equation")? != NO_NODE
+    }
+    channel.speaker.low_pass = low_pass
+    channel.speaker.high_pass = high_pass
+    channel
+}
+
+priv fn before(a: (Option<f64>, Option<f64>), b: (Option<f64>, Option<f64>)) -> bool {
+    let a_start = a.0 ?? 0.0
+    let b_start = b.0 ?? 0.0
+    a_start < b_start || (a_start == b_start && (a.1 ?? 0.0) < (b.1 ?? 0.0))
+}
+
+pub fn XmlTree.object_block(t: XmlTree, node: u32, start: Option<f64>, duration: Option<f64>) -> AdmBlock fails { AdmError } {
+    let p = t.position(node, false)?
+    if (t.flag_of(node, "cartesian")? ?? false) != p.cartesian { fail t.error(node, "mismatch between the cartesian element and the coordinates of the position") }
+    if !p.cartesian && (p.a.abs() > 180.0 || p.b.abs() > 90.0 || p.c < 0.0) {
+        fail t.error(node, "the position is out of range (azimuth -180 to 180, elevation -90 to 90, distance from 0)")
+    }
+    let jump = t.flag_of(node, "jumpPosition")? ?? false
+    let interpolation: Option<f64> = .None
+    if jump {
+        let element = t.single(node, "jumpPosition")?
+        if t.attribute(element, "interpolationLength") is .Some(length) { interpolation = .Some(t.number(element, length)?) }
+    }
+    let metadata = ObjectMetadata {
+        cartesian: p.cartesian
+        width: t.number_of(node, "width")? ?? 0.0, height: t.number_of(node, "height")? ?? 0.0, depth: t.number_of(node, "depth")? ?? 0.0
+        gain: t.gain_of(node)?, diffuse: t.number_of(node, "diffuse")? ?? 0.0
+    }
+    if p.cartesian { metadata.cube = Vec3.of(p.a, p.b, p.c) } else { metadata.polar = Polar { azimuth: p.a, elevation: p.b, distance: p.c } }
+    AdmBlock { node, start, duration, metadata, jump, interpolation }
+}
+
+pub fn XmlTree.speaker_position(t: XmlTree, node: u32) -> SpeakerPosition fails { AdmError } { t.position(node, true)? }
+
+/// The position elements of a block: three polar (azimuth, elevation, distance) or Cartesian (X, Y, Z) values, with the
+/// bounds and screen edge locks DirectSpeakers blocks may have.
+pub fn XmlTree.position(t: XmlTree, node: u32, bounds: bool) -> SpeakerPosition fails { AdmError } {
+    // Polar coordinates, then Cartesian ones, each as a value, a lower and an upper bound
+    let found: [Option<f64>; 18] = [.None; 18]
+    let result = SpeakerPosition {}
+    let at = t.child(node)
+    while at != NO_NODE {
+        if t.named(at, "position") {
+            let coordinate = t.required(at, "coordinate")?
+            let axis: u64 = match coordinate {
+                "azimuth" => 0,
+                "elevation" => 1,
+                "distance" => 2,
+                "X" => 3,
+                "Y" => 4,
+                "Z" => 5,
+                _ => fail t.error(at, "unknown coordinate $coordinate"),
+            }
+            let bound = if bounds { t.attribute(at, "bound") ?? "value" } else { "value" }
+            let which: u64 = match bound {
+                "value" => 0,
+                "min" => 1,
+                "max" => 2,
+                _ => fail t.error(at, "unexpected bound $bound"),
+            }
+            if found[axis * 3 + which].is_some() { fail t.error(at, "duplicate $coordinate coordinates") }
+            found[axis * 3 + which] = .Some(t.number(at, t.value(at))?)
+            if bounds && t.attribute(at, "screenEdgeLock") is .Some(edge) {
+                let sideways = axis % 3 == 0 && (edge == "left" || edge == "right")
+                let upright = (axis == 1 || axis == 5) && (edge == "top" || edge == "bottom")
+                if which != 0 || !(sideways || upright) { fail t.error(at, "invalid screenEdgeLock $edge for $bound of $coordinate") }
+                result.screen_edge_lock = true
+            }
+        }
+        at = t.next(at)
+    }
+
+    // The third coordinate is optional: distance defaults to 1 and Z to 0
+    let cartesian = found[9].is_some()
+    let base: u64 = if cartesian { 9 } else { 0 }
+    let others: u64 = 9 - base
+    let mixed = false
+    for i in others..others + 9 { mixed = mixed || found[i].is_some() }
+    let .Some(a) = found[base] else { fail t.error(node, POSITION_RULE) }
+    let .Some(b) = found[base + 3] else { fail t.error(node, POSITION_RULE) }
+    if mixed || (found[base + 6] is .None && (found[base + 7].is_some() || found[base + 8].is_some())) { fail t.error(node, POSITION_RULE) }
+    result.cartesian = cartesian
+    result.a = a
+    result.b = b
+    result.c = found[base + 6] ?? (if cartesian { 0.0 } else { 1.0 })
+    result.a_bounds = Bounds { min: found[base + 1], max: found[base + 2] }
+    result.b_bounds = Bounds { min: found[base + 4], max: found[base + 5] }
+    result.c_bounds = Bounds { min: found[base + 7], max: found[base + 8] }
+    result
+}
+
+priv const POSITION_RULE: str = "expected azimuth, elevation and optionally distance, or X, Y and optionally Z"
+
+/// Take track numbers, and the format references the XML does not have, from the chna chunk (load_chna_chunk in the
+/// reference).
+pub fn Adm.apply_chna(mut a: Adm, chna: [u8]) fails { AdmError } {
+    let table = media.spatial.parse_chna(chna, media.core.Limits { max_channels: 0xffff }) catch { _ => fail AdmError.Invalid { message: "The chna chunk is damaged." } }
+    for row in table.audio_ids {
+        let number = row.track_index.to_u64()
+        let uid = row.uid.trim()
+        // Writers that reserve rows leave the unused ones zeroed
+        if number == 0 && uid == "" { continue }
+        let at = a.tracks.len()
+        let known = a.ids.get_cloned(std.text.ascii_lower_str(uid))
+        if known is .Some(place) && place.kind == .Track {
+            at = place.index
+        } else {
+            let header = AdmHeader { id: uid.clone() }
+            at = a.place(header, .Track, a.tracks.len())?
+            put(mut a.tracks, at, AdmTrack { header })
+        }
+        if a.tracks[at].number is .Some(other) && other != number { fail AdmError.Invalid { message: "Track UID $uid is on both track $other and track $number in the chna chunk." } }
+        a.tracks[at].number = .Some(number)
+
+        // BS.2076-2 lets the chna chunk point at the channel format instead of a track format
+        let format = row.track_ref.trim()
+        if std.text.ascii_lower_str(format).starts_with("ac_") {
+            check_chna(uid, "audioChannelFormatIDRef", a.tracks[at].channel_ref, format)?
+            if a.tracks[at].track_ref is .None { a.tracks[at].channel_ref = .Some(format) }
+        } else if format != "" {
+            check_chna(uid, "audioTrackFormatIDRef", a.tracks[at].track_ref, format)?
+            if a.tracks[at].channel_ref is .None { a.tracks[at].track_ref = .Some(format) }
+        }
+        let pack = row.pack_ref.trim()
+        if pack != "" {
+            check_chna(uid, "audioPackFormatIDRef", a.tracks[at].pack_ref, pack)?
+            a.tracks[at].pack_ref = .Some(pack)
+        }
+    }
+}
+
+priv fn check_chna(uid: str, what: str, in_xml: Option<str>, in_chna: str) fails { AdmError } {
+    if in_xml is .Some(other) && !std.text.eq_ignore_ascii_case(other, in_chna) {
+        fail AdmError.Invalid { message: "Track UID $uid: $what is $in_chna in the chna chunk but $other in the axml chunk." }
+    }
+}
+
+/// Without a chna chunk, the number in the track UID is the best guess (guess_track_indices in the reference).
+pub fn Adm.guess_track_numbers(mut a: Adm) fails { AdmError } {
+    for track in mut a.tracks {
+        let id = std.text.ascii_lower_str(track.header.id)
+        if id.len() != 12 || !id.starts_with("atu_") { fail AdmError.Invalid { message: "Track UID ${track.header.id}: cannot tell the track number without a chna chunk." } }
+        track.number = .Some(std.num.parse_u64_radix(id[4..], 16) catch { _ => fail AdmError.Invalid { message: "Track UID ${track.header.id}: cannot tell the track number without a chna chunk." } })
+    }
+}
+
+/// The position of the element with an ID in the list of its kind.
+pub fn Adm.find(a: Adm, id: str, kind: AdmKind, from: str) -> u64 fails { AdmError } {
+    let place = a.ids.get_cloned(std.text.ascii_lower_str(id))
+    if place is .Some(found) && found.kind == kind { return found.index }
+    fail AdmError.Invalid { message: "$from refers to $id, which is not defined." }
+}
+
+pub fn Adm.find_all(a: Adm, ids: Vec<str>, kind: AdmKind, from: str) -> Vec<u64> fails { AdmError } {
+    let found: Vec<u64> = []
+    for id in ids { found.push(a.find(id, kind, from)?) }
+    found
+}
+
+/// Turn ID references into positions in the lists (lazy_lookup_references in the reference).
+pub fn Adm.resolve(mut a: Adm) fails { AdmError } {
+    for i in 0..a.programmes.len() {
+        // Some exports list a content for channels even when they have none and leave it out; a content that is not there
+        // has nothing to play, so unlike other dangling references it is skipped
+        let found: Vec<u64> = []
+        for id in a.programmes[i].content_refs {
+            if a.ids.get_cloned(std.text.ascii_lower_str(id)).is_some() { found.push(a.find(id, .Content, a.programmes[i].header.id)?) }
+        }
+        a.programmes[i].contents = found
+    }
+    for i in 0..a.contents.len() {
+        let found = a.find_all(a.contents[i].object_refs, .Object, a.contents[i].header.id)?
+        a.contents[i].objects = found
+    }
+    for i in 0..a.objects.len() {
+        let id = a.objects[i].header.id.clone()
+        let packs = a.find_all(a.objects[i].pack_refs, .Pack, id)?
+        let objects = a.find_all(a.objects[i].object_refs, .Object, id)?
+        let complementary = a.find_all(a.objects[i].complementary_refs, .Object, id)?
+        let tracks: Vec<Option<u64>> = []
+        for track in a.objects[i].track_refs {
+            if std.text.eq_ignore_ascii_case(track, SILENT_TRACK) { tracks.push(.None) } else { tracks.push(.Some(a.find(track, .Track, id)?)) }
+        }
+        a.objects[i].packs = packs
+        a.objects[i].objects = objects
+        a.objects[i].complementary = complementary
+        a.objects[i].tracks = tracks
+    }
+    for i in 0..a.packs.len() {
+        let channels = a.find_all(a.packs[i].channel_refs, .Channel, a.packs[i].header.id)?
+        let packs = a.find_all(a.packs[i].pack_refs, .Pack, a.packs[i].header.id)?
+        a.packs[i].channels = channels
+        a.packs[i].packs = packs
+    }
+    // Track and stream formats may point at each other from either side
+    for i in 0..a.streams.len() {
+        let id = a.streams[i].header.id.clone()
+        if a.streams[i].channel_ref.clone() is .Some(channel) { a.streams[i].channel = .Some(a.find(channel, .Channel, id)?) }
+        for format in a.find_all(a.streams[i].track_refs, .TrackFormat, id)? { a.link(format, i)? }
+    }
+    for i in 0..a.track_formats.len() {
+        if a.track_formats[i].stream_ref.clone() is .Some(stream) {
+            let to = a.find(stream, .Stream, a.track_formats[i].header.id)?
+            a.link(i, to)?
+        }
+    }
+    for i in 0..a.tracks.len() {
+        let id = a.tracks[i].header.id.clone()
+        if std.text.eq_ignore_ascii_case(id, SILENT_TRACK) { fail AdmError.Invalid { message: "audioTrackUID $SILENT_TRACK is reserved for silent tracks but is defined in the file." } }
+        if a.tracks[i].track_ref.clone() is .Some(format) {
+            let at = a.find(format, .TrackFormat, id)?
+            a.tracks[i].track_format = .Some(at)
+            if a.track_formats[at].stream is .Some(stream) { a.tracks[i].channel = a.streams[stream].channel }
+        }
+        if a.tracks[i].channel_ref.clone() is .Some(channel) { a.tracks[i].channel = .Some(a.find(channel, .Channel, id)?) }
+        if a.tracks[i].pack_ref.clone() is .Some(pack) { a.tracks[i].pack = .Some(a.find(pack, .Pack, id)?) }
+    }
+}
+
+pub const SILENT_TRACK: str = "ATU_00000000"
+
+pub fn Adm.link(mut a: Adm, format: u64, stream: u64) fails { AdmError } {
+    if a.track_formats[format].stream is .Some(other) && other != stream {
+        fail AdmError.Invalid { message: "${a.track_formats[format].header.id} is linked to more than one audioStreamFormat." }
+    }
+    a.track_formats[format].stream = .Some(stream)
+}

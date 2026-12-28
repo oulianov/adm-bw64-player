@@ -1,0 +1,12 @@
+/// The scene the player opens with: a piece of music for a bed and moving objects, played by synthesizers as it is read.
+Package {
+    name: "demo"
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "media.core" }
+        Dep { name: "media.io" }
+        Dep { name: "media.spatial" }
+    ]
+}

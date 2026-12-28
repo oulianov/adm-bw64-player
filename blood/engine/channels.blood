@@ -1,0 +1,79 @@
+// Port of the C# engine's MixBus: the mixing of VISR's rcl::GainMatrix (rbbl::GainFader) and rcl::Add, and of libear's
+// LinearInterpMatrix (ear/dsp/gain_interpolator.hpp).
+namespace ear
+
+/// One block of several channels, one after the other. It keeps track of the channels that hold nothing, so that the
+/// stages that follow can skip them.
+pub struct Channels {
+    pub samples: Vec<f32>
+    /// Whether each channel may hold sound. The samples of the others are not to be read.
+    pub active: Vec<bool>
+    /// Samples per channel.
+    pub block: u64
+}
+
+pub fn Channels.new(count: u64, block: u64) -> Channels {
+    Channels { samples: Vec.filled(count * block, 0.0), active: Vec.filled(count, false), block }
+}
+
+pub fn Channels.count(c: Channels) -> u64 { c.active.len() }
+
+/// The samples of a channel.
+pub fn Channels.of(c: Channels, channel: u64) -> [f32] from { c } {
+    c.samples.view_of()[channel * c.block..(channel + 1) * c.block]
+}
+
+/// Start a new block with all channels silent.
+pub fn Channels.clear(mut c: Channels) {
+    for i in 0..c.active.len() { c.active[i] = false }
+}
+
+/// Add a signal to a channel, sample i scaled by first + i * step, so that gains move linearly over the block and gain
+/// changes do not click. The two libraries differ in where a ramp from an old gain starts: VISR reaches the new gain on
+/// the last sample of the block (first = old + step), libear one sample after it (first = old).
+pub fn Channels.add(mut c: Channels, channel: u64, source: [f32], first: f32, step: f32) {
+    let from = channel * c.block
+    if !c.active[channel] {
+        std.slice.fill(mut c.samples[from..from + c.block], 0.0)
+        c.active[channel] = true
+    }
+    mix(mut c.samples[from..from + c.block], source, first, step)
+}
+
+priv fn mix(mut target: [f32], source: [f32], first: f32, step: f32) {
+    let n = target.len()
+    let i: u64 = 0
+    if step == 0.0 {
+        let gain = std.simd.f32x4.splat(first)
+        while i + 4 <= n {
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(target, i).add(std.simd.f32x4.load_slice(source, i).mul(gain)), mut target, i)
+            i += 4
+        }
+        while i < n {
+            target[i] = target[i] + source[i] * first
+            i += 1
+        }
+        return
+    }
+    let offset = std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0])
+    let steps = std.simd.f32x4.splat(step)
+    let firsts = std.simd.f32x4.splat(first)
+    while i + 4 <= n {
+        // Computed from the sample number each time, so rounding does not build up along the block
+        let gain = firsts.add(offset.add(std.simd.f32x4.splat(i.to_f32())).mul(steps))
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(target, i).add(std.simd.f32x4.load_slice(source, i).mul(gain)), mut target, i)
+        i += 4
+    }
+    while i < n {
+        target[i] = target[i] + source[i] * (first + i.to_f32() * step)
+        i += 1
+    }
+}
+
+/// Whether any sample is not zero.
+priv fn has_sound(samples: [f32]) -> bool {
+    for s in samples {
+        if s != 0.0 { return true }
+    }
+    false
+}
