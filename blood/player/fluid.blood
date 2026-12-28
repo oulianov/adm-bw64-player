@@ -12,7 +12,10 @@ pub const POOL_AT: f32 = -1.16
 
 /// How far drops feel each other.
 priv const REACH: f32 = 0.085
-priv const SLOTS: u64 = 8192
+/// Cells in a row, and rows. Cells next to each other in a row are so in memory. Rows far from each other may share one, as
+/// distance keeps their drops apart; those of neighbours never do.
+priv const COLUMNS: u64 = 64
+priv const ROWS: u64 = 128
 priv const GRAVITY: f32 = 3.4
 /// How much louder a source has to get at once to throw drops off, and how large those are at most.
 priv const HARD: f32 = 0.3
@@ -29,13 +32,9 @@ pub struct Drop {
     pub vx: f32, pub vy: f32, pub vz: f32
     /// How fresh it is, from 0 to 1.
     pub heat: f32
-    ax: f32, ay: f32, az: f32
-    pressure: f32, near: f32
     /// Its radius when it has grown.
     full: f32
     owner: u32
-    next: u32
-    cx: i32, cy: i32, cz: i32
     clings: bool
 }
 
@@ -54,18 +53,27 @@ pub struct Wound {
     held: f32
 }
 
-/// Two drops that feel each other: which, how much from 0 to 1, and how far apart they are.
-@derive(Copy)
-priv struct Pair { a: u32, b: u32, near: f32, far: f32 }
+/// The drops in the order of the cells they are in, so that those who may feel each other are side by side in memory and are
+/// looked at four at a time.
+priv struct Crowd {
+    /// Where the drops of each cell begin, and which drop is at each place.
+    first: Vec<u32> = []
+    who: Vec<u32> = []
+    /// The cell of each drop, by its number.
+    cells: Vec<u32> = []
+    x: Vec<f32> = [], y: Vec<f32> = [], z: Vec<f32> = []
+    vx: Vec<f32> = [], vy: Vec<f32> = [], vz: Vec<f32> = []
+    pressure: Vec<f32> = [], near: Vec<f32> = []
+    ax: Vec<f32> = [], ay: Vec<f32> = [], az: Vec<f32> = []
+}
 
 pub struct Fluid {
     pub drops: Vec<Drop> = []
     pub pool: Vec<f32> = []
     priv flow: Vec<f32> = []
     priv wounds: Vec<Wound> = []
-    priv slots: Vec<u32> = []
+    priv crowd: Crowd = Crowd {}
     priv seed: u32 = 2463534242
-    priv pairs: Vec<Pair> = []
     priv owed: f32 = 0.0
     /// Seconds without anything that moves it.
     priv calm: f32 = 0.0
@@ -98,7 +106,7 @@ pub fn Fluid.fill(mut f: Fluid, wounds: [Wound]) {
     for w in wounds { f.wounds.push(w) }
     f.pool = Vec.filled(POOL * POOL, 0.0f32)
     f.flow = Vec.filled(POOL * POOL, 0.0f32)
-    f.slots = Vec.filled(SLOTS, 0u32)
+    f.crowd = Crowd.new(DROPS)
     f.drops = []
     if !f.is_open() { return }
     for _ in 0..DROPS {
@@ -153,7 +161,11 @@ priv fn Fluid.bleed(mut f: Fluid, i: u64) {
 
 priv fn w_spread(w: Wound) -> f32 { 0.06f32 + w.spread * 0.5 }
 
-/// Move on by some seconds. Shows at most 60 steps a second.
+/// The longest a step may be, in seconds.
+priv const LONGEST: f32 = 0.025
+
+/// Move on by some seconds, in one step, at most 60 times a second. Where frames come late the liquid gets slower: catching up
+/// would make the next one later still.
 pub fn Fluid.flow_on(mut f: Fluid, wounds: [Wound], passed: f32) {
     if wounds.len() != f.wounds.len() || (f.drops.is_empty() && any_open(wounds)) {
         f.fill(wounds)
@@ -161,7 +173,7 @@ pub fn Fluid.flow_on(mut f: Fluid, wounds: [Wound], passed: f32) {
     }
     f.owed += passed
     if f.drops.is_empty() || f.owed < 0.0155 { return }
-    let elapsed = std.f32.min(f.owed, 0.1)
+    let elapsed = std.f32.min(f.owed, LONGEST)
     f.owed = 0.0
     f.calm += elapsed
     for k in 0..wounds.len() {
@@ -183,12 +195,9 @@ pub fn Fluid.flow_on(mut f: Fluid, wounds: [Wound], passed: f32) {
     }
     if f.calm > STILL { return }
     f.moves += 1
-    let steps = std.num.clamp<u64>((elapsed * 60.0 + 0.6).to_u64(), 1, 4)
-    for _ in 0..steps {
-        f.step(elapsed / steps.to_f32())
-        f.ripple()
-        for k in 0..f.wounds.len() { f.wounds[k].hit = 0.0 }
-    }
+    f.step(elapsed)
+    f.ripple()
+    for k in 0..f.wounds.len() { f.wounds[k].hit = 0.0 }
 }
 
 priv fn Fluid.carry(mut f: Fluid, wound: u64, x: f32, y: f32, z: f32) {
@@ -203,81 +212,173 @@ priv fn any_open(wounds: [Wound]) -> bool {
     false
 }
 
-priv fn slot_of(x: i32, y: i32, z: i32) -> u64 {
-    ((x.to_i64() * 73856093) ^ (y.to_i64() * 19349663) ^ (z.to_i64() * 83492791)).to_u64() % SLOTS
+@inline(always)
+priv fn four(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+
+/// The number of a cell along one side of the room, away from the ends of a row.
+@inline(always)
+priv fn side_of(x: f32) -> u64 { std.f32.clamp(x / REACH + 32.0, 1.0, 62.0).to_u64() }
+
+@inline(always)
+priv fn cell_of(x: f32, y: f32, z: f32) -> u64 { (side_of(y) + side_of(z) * 11) % ROWS * COLUMNS + side_of(x) }
+
+/// From a row to those around it whose drops come after its own: beside it, and the three above.
+priv const BESIDE: [u64; 4] = [1, 10, 11, 12]
+
+priv fn Crowd.new(drops: u64) -> Crowd {
+    // simd<f32, 4> are read at a time, also from the last one on
+    let none: Vec<f32> = Vec.filled(drops + 4, 0.0f32)
+    Crowd {
+        first: Vec.filled(ROWS * COLUMNS + 1, 0u32), who: Vec.filled(drops, 0u32), cells: Vec.filled(drops, 0u32)
+        x: none.clone(), y: none.clone(), z: none.clone(), vx: none.clone(), vy: none.clone(), vz: none.clone()
+        pressure: none.clone(), near: none.clone(), ax: none.clone(), ay: none.clone(), az: none
+    }
 }
 
-priv fn cell_of(x: f32) -> i32 { ((x + 40.0) / REACH).to_i32() }
+/// Put the drops in the order of their cells.
+priv fn Crowd.gather(mut c: Crowd, drops: [Drop]) {
+    std.slice.fill(mut c.first, 0u32)
+    for i in 0..drops.len() {
+        let cell = cell_of(drops[i].x, drops[i].y, drops[i].z)
+        c.cells[i] = cell.to_u32()
+        c.first[cell] += 1
+    }
+    let sum: u32 = 0
+    for s in 0..c.first.len() {
+        sum += c.first[s]
+        c.first[s] = sum
+    }
+    // Each cell begins at its end, and is filled down to its beginning
+    for i in 0..drops.len() {
+        let cell = c.cells[i].to_u64()
+        c.first[cell] -= 1
+        let at = c.first[cell].to_u64()
+        let d = drops[i]
+        c.who[at] = i.to_u32()
+        c.x[at] = d.x
+        c.y[at] = d.y
+        c.z[at] = d.z
+        c.vx[at] = d.vx
+        c.vy[at] = d.vy
+        c.vz[at] = d.vz
+    }
+}
+
+/// Where the drops are that one may feel, each pair once: those after it in its own row, and those of four more.
+priv fn Crowd.around(c: Crowd, at: u64) -> [(u64, u64); 5] {
+    let cell = c.cells[c.who[at].to_u64()].to_u64()
+    let row = cell / COLUMNS
+    let x = cell % COLUMNS
+    let parts: [(u64, u64); 5] = [(at + 1, c.first[cell + 2].to_u64()); 5]
+    for k in 0..4u64 {
+        let there = (row + BESIDE[k]) % ROWS * COLUMNS + x
+        parts[k + 1] = (c.first[there - 1].to_u64(), c.first[there + 2].to_u64())
+    }
+    parts
+}
+
+/// How much a drop feels four others, from 0 to 1, and how far they are. Those from `end` on are not meant.
+@inline(always)
+priv fn feel(dx: simd<f32, 4>, dy: simd<f32, 4>, dz: simd<f32, 4>, j: u64, end: u64) -> (simd<f32, 4>, simd<f32, 4>) {
+    let far = std.simd.f32x4.sqrt(dx * dx + dy * dy + dz * dz)
+    let q = four(1.0) - far * four(1.0f32 / REACH)
+    let left = (end - j).to_f32()
+    let meant = (q > four(0.0)) & (std.simd.f32x4.from_array([0.0f32, 1.0, 2.0, 3.0]) < four(left))
+    (std.simd.f32x4.select(meant, q, four(0.0)), far)
+}
+
+/// Find how crowded each drop is.
+priv fn Crowd.meet(mut c: Crowd) {
+    std.slice.fill(mut c.pressure, 0.0f32)
+    std.slice.fill(mut c.near, 0.0f32)
+    for i in 0..c.who.len() {
+        let x = four(c.x[i])
+        let y = four(c.y[i])
+        let z = four(c.z[i])
+        let density = four(0.0)
+        let near = four(0.0)
+        for (begin, end) in c.around(i) {
+            let j = begin
+            while j < end {
+                let (q, _) = feel(x - std.simd.f32x4.load_slice(c.x, j), y - std.simd.f32x4.load_slice(c.y, j), z - std.simd.f32x4.load_slice(c.z, j), j, end)
+                let q2 = q * q
+                let q3 = q2 * q
+                density = density + q2
+                near = near + q3
+                std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(c.pressure, j) + q2, mut c.pressure, j)
+                std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(c.near, j) + q3, mut c.near, j)
+                j += 4
+            }
+        }
+        c.pressure[i] += std.simd.f32x4.reduce_add(density)
+        c.near[i] += std.simd.f32x4.reduce_add(near)
+    }
+}
+
+/// As in Blood's own liquid: too few neighbours pull, too many push, and those very close push harder.
+priv fn Crowd.push(mut c: Crowd) {
+    for i in 0..c.who.len() {
+        c.pressure[i] = std.f32.min((c.pressure[i] - 2.7) * 0.35, 3.0)
+        c.near[i] = std.f32.min(c.near[i] * 0.46, 3.0)
+    }
+    std.slice.fill(mut c.ax, 0.0f32)
+    std.slice.fill(mut c.ay, 0.0f32)
+    std.slice.fill(mut c.az, 0.0f32)
+    for i in 0..c.who.len() {
+        let x = four(c.x[i])
+        let y = four(c.y[i])
+        let z = four(c.z[i])
+        let vx = four(c.vx[i])
+        let vy = four(c.vy[i])
+        let vz = four(c.vz[i])
+        let pressure = four(c.pressure[i])
+        let near = four(c.near[i])
+        let ax = four(0.0)
+        let ay = four(0.0)
+        let az = four(0.0)
+        for (begin, end) in c.around(i) {
+            let j = begin
+            while j < end {
+                let dx = x - std.simd.f32x4.load_slice(c.x, j)
+                let dy = y - std.simd.f32x4.load_slice(c.y, j)
+                let dz = z - std.simd.f32x4.load_slice(c.z, j)
+                let (q, far) = feel(dx, dy, dz, j, end)
+                let apart = std.simd.f32x4.select(far > four(3e-5), far, four(3e-5))
+                let push = four(11.0) * q * (pressure + std.simd.f32x4.load_slice(c.pressure, j) + q * (near + std.simd.f32x4.load_slice(c.near, j))) / apart
+                let drag = four(5.0) * q * q
+                let fx = dx * push + (std.simd.f32x4.load_slice(c.vx, j) - vx) * drag
+                let fy = dy * push + (std.simd.f32x4.load_slice(c.vy, j) - vy) * drag
+                let fz = dz * push + (std.simd.f32x4.load_slice(c.vz, j) - vz) * drag
+                ax = ax + fx
+                ay = ay + fy
+                az = az + fz
+                std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(c.ax, j) - fx, mut c.ax, j)
+                std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(c.ay, j) - fy, mut c.ay, j)
+                std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(c.az, j) - fz, mut c.az, j)
+                j += 4
+            }
+        }
+        c.ax[i] += std.simd.f32x4.reduce_add(ax)
+        c.ay[i] += std.simd.f32x4.reduce_add(ay)
+        c.az[i] += std.simd.f32x4.reduce_add(az)
+    }
+}
 
 priv fn Fluid.step(mut f: Fluid, dt: f32) {
-    f.meet()
-    // As in Blood's own liquid: too few neighbours pull, too many push, and those very close push harder
-    for i in 0..f.drops.len() {
-        f.drops[i].pressure = std.f32.min((f.drops[i].pressure - 2.7) * 0.35, 3.0)
-        f.drops[i].near = std.f32.min(f.drops[i].near * 0.46, 3.0)
-    }
-    for p in f.pairs {
-        let a = f.drops[p.a.to_u64()]
-        let b = f.drops[p.b.to_u64()]
-        let q = p.near
-        let push = 11.0f32 * q * (a.pressure + b.pressure + q * (a.near + b.near)) / p.far
-        let drag = 5.0f32 * q * q
-        let x = (a.x - b.x) * push + (b.vx - a.vx) * drag
-        let y = (a.y - b.y) * push + (b.vy - a.vy) * drag
-        let z = (a.z - b.z) * push + (b.vz - a.vz) * drag
-        f.drops[p.a.to_u64()].ax += x
-        f.drops[p.a.to_u64()].ay += y
-        f.drops[p.a.to_u64()].az += z
-        f.drops[p.b.to_u64()].ax -= x
-        f.drops[p.b.to_u64()].ay -= y
-        f.drops[p.b.to_u64()].az -= z
-    }
-    for i in 0..f.drops.len() { f.move_drop(i, dt) }
-}
-
-/// Find the drops that feel each other, and how crowded each is.
-priv fn Fluid.meet(mut f: Fluid) {
-    for i in 0..SLOTS { f.slots[i] = 0 }
+    f.crowd.gather(f.drops)
+    f.crowd.meet()
+    f.crowd.push()
     for k in 0..f.wounds.len() { f.wounds[k].held = 0.0 }
-    f.pairs.clear()
-    for i in 0..f.drops.len() {
-        let d = f.drops[i]
-        if d.clings { f.wounds[d.owner.to_u64()].held += 1.0 }
-        d.cx = cell_of(d.x)
-        d.cy = cell_of(d.y)
-        d.cz = cell_of(d.z)
-        let density = 0.0f32
-        let near = 0.0f32
-        for z in 0..3i32 { for y in 0..3i32 { for x in 0..3i32 {
-            let cx = d.cx + x - 1
-            let cy = d.cy + y - 1
-            let cz = d.cz + z - 1
-            let j = f.slots[slot_of(cx, cy, cz)]
-            while j != 0 {
-                let o = f.drops[j.to_u64() - 1]
-                let other = j - 1
-                j = o.next
-                if o.cx != cx || o.cy != cy || o.cz != cz { continue }
-                let d2 = (d.x - o.x) * (d.x - o.x) + (d.y - o.y) * (d.y - o.y) + (d.z - o.z) * (d.z - o.z)
-                if d2 >= REACH * REACH || d2 < 1e-9 { continue }
-                let far = std.f32.sqrt(d2)
-                let q = 1.0f32 - far / REACH
-                density += q * q
-                near += q * q * q
-                f.drops[other.to_u64()].pressure += q * q
-                f.drops[other.to_u64()].near += q * q * q
-                f.pairs.push(Pair { a: i.to_u32(), b: other, near: q, far })
-            }
-        } } }
-        let slot = slot_of(d.cx, d.cy, d.cz)
-        f.drops[i] = Drop { pressure: density, near, ax: 0.0, ay: 0.0, az: 0.0, next: f.slots[slot], ..d }
-        f.slots[slot] = i.to_u32() + 1
-    }
+    for d in f.drops { if d.clings { f.wounds[d.owner.to_u64()].held += 1.0 } }
+    for at in 0..f.drops.len() { f.move_drop(f.crowd.who[at].to_u64(), dt, f.crowd.ax[at], f.crowd.ay[at], f.crowd.az[at]) }
 }
 
 /// The speed of a drop that clings is that beside its wound.
-priv fn Fluid.move_drop(mut f: Fluid, i: u64, dt: f32) {
+priv fn Fluid.move_drop(mut f: Fluid, i: u64, dt: f32, pushed_x: f32, pushed_y: f32, pushed_z: f32) {
     let d = f.drops[i]
+    let ax = pushed_x
+    let ay = pushed_y
+    let az = pushed_z
     let w = f.wounds[d.owner.to_u64()]
     if d.clings {
         // Most of the way it goes along; the rest makes it longer
@@ -290,16 +391,16 @@ priv fn Fluid.move_drop(mut f: Fluid, i: u64, dt: f32) {
         let far = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
         let pull = 70.0f32 / (1.0f32 + w.spread * 6.0)
         let drag = 6.0f32 + 12.0 * std.f32.max(1.0f32 - w.slow * 3.0, 0.0) + 8.0 * f.calm
-        d.ax += dx * pull - d.vx * drag
-        d.ay += dy * pull - d.vy * drag
-        d.az += dz * pull - d.vz * drag
+        ax += dx * pull - d.vx * drag
+        ay += dy * pull - d.vy * drag
+        az += dz * pull - d.vz * drag
         if w.level > 0.1 && !f.gentle {
             // Its surface trembles with what is loud
             let (x, y, z) = f.way()
             let shake = w.level * w.level * 14.0
-            d.ax += x * shake
-            d.ay += y * shake
-            d.az += z * shake
+            ax += x * shake
+            ay += y * shake
+            az += z * shake
         }
         if w.hit > 0.0 {
             let out = w.hit * (1.0f32 + 4.0 * f.chance()) / (far + 0.02)
@@ -317,7 +418,7 @@ priv fn Fluid.move_drop(mut f: Fluid, i: u64, dt: f32) {
             }
         }
     } else {
-        d.az -= GRAVITY
+        az -= GRAVITY
         let air = std.f32.exp(0.0f32 - dt * 0.35)
         d.vx *= air
         d.vy *= air
@@ -332,9 +433,9 @@ priv fn Fluid.move_drop(mut f: Fluid, i: u64, dt: f32) {
         f.bleed(i)
         return
     }
-    d.vx = std.f32.clamp(d.vx + d.ax * dt, -7.0, 7.0)
-    d.vy = std.f32.clamp(d.vy + d.ay * dt, -7.0, 7.0)
-    d.vz = std.f32.clamp(d.vz + d.az * dt, -7.0, 7.0)
+    d.vx = std.f32.clamp(d.vx + ax * dt, -7.0, 7.0)
+    d.vy = std.f32.clamp(d.vy + ay * dt, -7.0, 7.0)
+    d.vz = std.f32.clamp(d.vz + az * dt, -7.0, 7.0)
     d.x += d.vx * dt
     d.y += d.vy * dt
     d.z += d.vz * dt

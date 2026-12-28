@@ -71,9 +71,9 @@ pub fn Song.read(s: Song, at: u64, most: u64, mut into: std.bytes.Bytes) -> u64 
         into.push_bytes(s.header[at..to])
         return to - at
     }
-    // Whole frames around the part, up to a number that does not take long
+    // Whole frames around the part, up to about a block of the player: a phone may not have the time for more at once
     let first = (at - s.header.len()) / FRAME
-    let last = std.num.min((end - s.header.len() + FRAME - 1) / FRAME, first + 4096)
+    let last = std.num.min((end - s.header.len() + FRAME - 1) / FRAME, first + 1024)
     let count = last - first
     let frames: Vec<u8> = Vec.filled(count * FRAME, 0)
     let samples: Vec<f32> = Vec.filled(count, 0.0)

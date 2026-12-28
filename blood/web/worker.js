@@ -2,9 +2,10 @@
 // sound go straight to the audio thread.
 import { Engine, demoSource } from "./engine.js"
 
-/** Samples per channel rendered at a time, and how many blocks are kept ready. A change is heard after these. */
+/** Samples per channel rendered at a time, how many blocks are kept ready, and how many at most where rendering is slow. A change is heard after these. */
 const BLOCK = 1024
-const READY = 5
+const MOST = 15
+let ready = 5
 
 let engine, source, module, data
 let port = null
@@ -134,7 +135,7 @@ function restart() {
 
 function fill() {
   if (!port || !info) return
-  while (!ended && sent - played < BLOCK * READY) {
+  while (!ended && sent - played < BLOCK * ready) {
     const at = engine.position()
     const block = new Float32Array(BLOCK * output.channels)
     const frames = engine.read(block)
@@ -218,6 +219,7 @@ const actions = {
     port.onmessage = ({ data }) => {
       if (data.turn !== turn) return
       played = data.played
+      if (data.late) ready = Math.min(ready + 3, MOST)
       attempt(fill)
     }
     restart()
