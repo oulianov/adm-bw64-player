@@ -31,7 +31,7 @@ const median = (values) => values.toSorted((a, b) => a - b)[values.length >> 1]
 
 const runs = { blood: [], csharp: [] }
 for (let i = 0; i < RUNS; i++) {
-  runs.blood.push(await run(blood, [file, "-", "--as", "none"]))
+  runs.blood.push(await run(blood, [file, os.devNull, "--as", "none"]))
   runs.csharp.push(await run(csharp, [file, "--time", "Binaural"]))
 }
 const [ours, theirs] = [runs.blood, runs.csharp].map((all) => [0, 1, 2].map((i) => median(all.map((one) => one[i]))))

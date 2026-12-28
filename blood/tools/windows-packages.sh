@@ -5,7 +5,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 commit="$(sed -n 's/.*commit: "\(.*\)"/\1/p' package.lock | sort -u)"
-paths="$(sed -n 's/^ *path: "\(.*\)"/\1/p' package.lock)"
+# Their own tests need `verify`
+paths="$(sed -n 's/^ *path: "\(.*\)"/\1/p' package.lock) pkg/verify"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 git init -q "$work"
