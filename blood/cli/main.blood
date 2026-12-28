@@ -3,7 +3,7 @@
 ///              [--mode bear|dodo|apap] [--place item,x,y,z] [--shift item,x,y,z]
 /// `raw` writes bare 32-bit float samples, and is the only one that takes a start and a length. `--place` puts an item of
 /// the scene, counted from 0, at a place in the room, and `--shift` moves it by a distance. `none` writes nothing, and tells
-/// how long the blocks took (tools/bench.mjs).
+/// how long reading the file and rendering it took (tools/bench.mjs).
 /// An input called `demo` is the piece the player opens with.
 /// The data files are looked for in the folder named by ADM_PLAYER_DATA, and the filters of the Dodo and Apap render modes
 /// in the one named by ADM_PLAYER_FILTERS.
@@ -95,6 +95,7 @@ priv fn run() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
 }
 
 priv fn render(data: ear.EngineData, output: ear.Output, options: Options) needs { media.io.Source, media.io.Sink, std.sys.Stdio, std.sys.Clock } fails { ear.AdmError, media.core.Error } {
+    if options.format == "none" { time_reading(data.common_definitions)? }
     let session = ear.Session.open(data, output, options.mode)?
     if session.notice != "" { std.sys.Stdio.eprintln(session.notice) }
     session.head = ear.Rotation.of_head(options.yaw, 0.0)
@@ -129,7 +130,17 @@ priv fn speed(seconds: f64, started: u64) -> str needs { std.sys.Clock } {
     "${std.text.fmt_f64_fixed(seconds, 2)} seconds of audio in ${std.text.fmt_f64_fixed(spent, 2)}, ${std.text.fmt_f64_fixed(seconds / spent, 0)} times real time"
 }
 
-/// Render everything, telling when the first block is there, then how many times faster than it plays that went.
+/// Read the metadata and all samples, and tell how many milliseconds that took.
+priv fn time_reading(common_definitions: [u8]) needs { media.io.Source, std.sys.Stdio, std.sys.Clock } fails { ear.AdmError, media.core.Error } {
+    let started = std.sys.Clock.now()
+    let (file, _) = ear.AudioFile.open(common_definitions, ear.RENDER_BLOCK)?
+    let block = ear.Channels.new(file.channels, ear.RENDER_BLOCK)
+    while file.read(mut block)? != 0 {}
+    std.sys.Stdio.eprintln("${(std.sys.Clock.now() - started).to_f64() / 1e6}")
+    let _ = media.io.Source.seek(media.io.SeekFrom.Start(0))?
+}
+
+/// Render everything, and tell how many times faster than it plays that went.
 priv fn time_blocks(mut session: ear.Session) needs { media.io.Source, std.sys.Stdio, std.sys.Clock } fails { ear.AdmError, media.core.Error } {
     let block: Vec<f32> = Vec.filled(ear.RENDER_BLOCK * session.channels(), 0.0)
     let started = std.sys.Clock.now()
@@ -137,7 +148,6 @@ priv fn time_blocks(mut session: ear.Session) needs { media.io.Source, std.sys.S
     loop {
         let got = session.read(mut block)?
         if got == 0 { break }
-        if total == 0 { std.sys.Stdio.eprintln("first") }
         total += got
     }
     let speed = total.to_f64() / session.file.sample_rate.to_f64() / ((std.sys.Clock.now() - started).to_f64() / 1e9)

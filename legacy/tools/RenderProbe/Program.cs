@@ -3,7 +3,7 @@
 //   dotnet run --project legacy/tools/RenderProbe -c Release -- file.wav
 // Or writes a render as raw 32-bit float samples, to compare it with another renderer's:
 //   dotnet run --project legacy/tools/RenderProbe -c Release -- file.wav --raw out.f32 7.1.4 [start seconds] [length seconds] [Bear|Dodo|Apap] [degrees the head is turned to the left]
-// Or times it in blocks of 1024 samples, as blood/tools/bench.mjs asks:
+// Or times reading it, then rendering it, in blocks of 1024 samples, as blood/tools/bench.mjs asks:
 //   dotnet run --project legacy/tools/RenderProbe -c Release -- file.wav --time Binaural
 using System.Diagnostics;
 using System.Numerics;
@@ -11,6 +11,7 @@ using AdmBw64Player;
 using AdmBw64Player.Apap;
 using AdmBw64Player.Dodo;
 using AdmBw64Player.Ear;
+using Cavern.Format;
 
 const int rate = 48000, n = 16384;
 string file = args[0];
@@ -71,14 +72,34 @@ foreach ((string name, OutputLayout layout, RenderMode mode) in new[] { ("Stereo
 foreach (string name in results.Keys.Where(name => name != "Stereo"))
     Console.WriteLine((name.Replace("Binaural ", "") + " - stereo").PadRight(18) + string.Join("", results["Stereo"].Select((v, i) => (10 * Math.Log10(results[name][i] / v)).ToString("+0.0;-0.0").PadLeft(9))));
 
-// Tells when the first block is there, then how many times faster than it plays the file was rendered.
+// Reads the metadata and all samples as the renderer does, and tells how many milliseconds that took.
+static void TimeReading(string path) {
+    const int block = 1024;
+    long started = Stopwatch.GetTimestamp();
+    AdmReader.Read(path);
+    using RIFFWaveReader reader = new(path);
+    reader.ReadHeader();
+    float[] interleaved = new float[block * reader.ChannelCount];
+    float[][] channels = [.. Enumerable.Range(0, reader.ChannelCount).Select(_ => new float[block])];
+    for (long start = 0; start < reader.Length; start += block) {
+        int frames = (int)Math.Min(block, reader.Length - start);
+        reader.ReadBlock(interleaved, 0, (long)frames * channels.Length);
+        for (int channel = 0; channel < channels.Length; channel++) {
+            float[] samples = channels[channel];
+            for (int frame = 0; frame < frames; frame++) samples[frame] = interleaved[frame * channels.Length + channel];
+        }
+    }
+    Console.Error.WriteLine(FormattableString.Invariant($"{Stopwatch.GetElapsedTime(started).TotalMilliseconds}"));
+}
+
+// Tells how long reading the file took, then how many times faster than it plays it was rendered.
 static void TimeBlocks(string[] args) {
+    TimeReading(args[0]);
     using AdmRenderer renderer = new(args[0], OutputLayout.Presets.Single(preset => preset.Name == args[2]), BearData.Load(Player.FindBearData()!));
     float[] block = [];
     long started = Stopwatch.GetTimestamp();
     for (long start = 0; start < renderer.Length; start += 1024) {
         renderer.Render(start, (int)Math.Min(1024, renderer.Length - start), ref block);
-        if (start == 0) Console.Error.WriteLine("first");
     }
     double speed = renderer.Length / (double)renderer.SampleRate / Stopwatch.GetElapsedTime(started).TotalSeconds;
     Console.Error.WriteLine(FormattableString.Invariant($"{speed}"));
