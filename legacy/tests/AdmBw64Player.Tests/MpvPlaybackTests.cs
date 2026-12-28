@@ -6,7 +6,7 @@ namespace AdmBw64Player.Tests;
 
 /// <summary>
 /// Runs the real mpv-cavern build against the render server, capturing what would reach the device.
-/// Inconclusive until scripts/build-mpv.sh has produced the binary.
+/// Inconclusive until legacy/scripts/build-mpv.sh has produced the binary.
 /// </summary>
 [TestClass]
 public class MpvPlaybackTests {
@@ -47,7 +47,7 @@ public class MpvPlaybackTests {
     static (float[] samples, int channels) Capture(OutputLayout layout, params string[] mpvArguments) {
         string? mpv = MpvPlayer.FindExecutable();
         if (mpv == null) {
-            Assert.Inconclusive("mpv-cavern is not built. Run scripts/build-mpv.sh first.");
+            Assert.Inconclusive("mpv-cavern is not built. Run legacy/scripts/build-mpv.sh first.");
         }
 
         string capture = Path.Combine(Path.GetTempPath(), $"admbw64-player-capture-{Guid.NewGuid():N}.wav");

@@ -14,7 +14,7 @@ trap 'rm -rf "$work"' EXIT
 
 copy_data() {
     mkdir -p "$1"
-    resources=../src/AdmBw64Player.Core/Ear/Resources
+    resources=data
     cp $resources/2094_common_definitions.xml $resources/Design_5200_100_random.dat ../build/bear/default_small.tf "$1/"
 }
 

@@ -3,7 +3,7 @@
 namespace ear
 
 priv fn common_definitions() -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    std.bytes.of_str(read_file("../src/AdmBw64Player.Core/Ear/Resources/2094_common_definitions.xml")?)
+    std.bytes.of_str(read_file("data/2094_common_definitions.xml")?)
 }
 
 /// A chna chunk with these rows: track number, UID, track or channel format, pack.

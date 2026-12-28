@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the mpv-cavern submodule as the player's headless audio engine.
-# The binary lands in build/mpv/mpv, where the player looks for it.
+# The binary lands in legacy/build/mpv/mpv, where the player looks for it.
 set -eu
 
 root="$(cd "$(dirname "$0")/.." && pwd)"

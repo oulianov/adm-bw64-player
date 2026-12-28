@@ -1,4 +1,4 @@
-// Build and run (from admbw64-player/): swiftc -O tools/apap-oracle/main.swift -o build/apap-oracle && build/apap-oracle local/apap local/apap/oracle
+// Build and run (from admbw64-player/): swiftc -O legacy/tools/apap-oracle/main.swift -o build/apap-oracle && build/apap-oracle local/apap local/apap/oracle
 //
 // Measurement oracle for AUSpatialMixer (aumx/3dem/appl) driven offline through the public Audio Unit API.
 // Arguments: <dir holding logic/ and Presets/ .aupreset files> <output dir> [--only <preset key>] [--serial] [--probe]

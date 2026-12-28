@@ -279,7 +279,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable {
     public MainViewModel() {
         string? mpv = MpvPlayer.FindExecutable();
         if (mpv == null) {
-            failure = "The mpv-cavern audio engine is missing. Build it with scripts/build-mpv.sh.";
+            failure = "The mpv-cavern audio engine is missing. Build it with legacy/scripts/build-mpv.sh.";
             return;
         }
         try {

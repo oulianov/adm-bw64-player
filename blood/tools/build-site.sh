@@ -8,5 +8,5 @@ cd "$(dirname "$0")/.."
 tools/build-wasm.sh "$site"
 cp -R web/. "$site/"
 rm -f "$site/blood-ui/README.md"
-resources=../src/AdmBw64Player.Core/Ear/Resources
+resources=data
 cp $resources/2094_common_definitions.xml $resources/Design_5200_100_random.dat ../build/bear/default_small.tf "$site/data/"

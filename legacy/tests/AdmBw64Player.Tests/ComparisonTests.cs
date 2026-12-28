@@ -225,7 +225,7 @@ public class ComparisonTests {
     public void MpvDecodesAnOriginalToTheFilesSampleRate() {
         string? mpv = MpvPlayer.FindExecutable();
         if (mpv == null) {
-            Assert.Inconclusive("mpv-cavern is not built. Run scripts/build-mpv.sh first.");
+            Assert.Inconclusive("mpv-cavern is not built. Run legacy/scripts/build-mpv.sh first.");
         }
 
         // One second at 44.1 kHz: a tone on the left, silence on the right

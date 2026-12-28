@@ -2,7 +2,7 @@
 // files as the C# engine's tests.
 namespace ear
 
-priv const FIXTURES: str = "../tests/AdmBw64Player.Tests/Ear/Fixtures"
+priv const FIXTURES: str = "engine/fixtures"
 
 priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.read_text(path) catch { _ => fail Error.BadData }
@@ -224,7 +224,7 @@ test "ambisonics decode like the reference" {
 }
 
 priv fn hoa_design() -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    std.bytes.of_str(read_file("../src/AdmBw64Player.Core/Ear/Resources/Design_5200_100_random.dat")?)
+    std.bytes.of_str(read_file("data/Design_5200_100_random.dat")?)
 }
 
 test "positions convert between polar and Cartesian like the reference" {

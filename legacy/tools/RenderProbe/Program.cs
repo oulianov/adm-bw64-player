@@ -1,8 +1,8 @@
 // Renders a file in stereo and in each binaural mode (BEAR, Dodo, Apap) without playing it, and prints what the renders are made of:
 // energy per frequency band over three 20 s excerpts, and peak level, clipped samples and speed over the whole file.
-//   dotnet run --project tools/RenderProbe -c Release -- file.wav
+//   dotnet run --project legacy/tools/RenderProbe -c Release -- file.wav
 // Or writes a render as raw 32-bit float samples, to compare it with another renderer's:
-//   dotnet run --project tools/RenderProbe -c Release -- file.wav --raw out.f32 7.1.4 [start seconds] [length seconds] [Bear|Dodo|Apap] [degrees the head is turned to the left]
+//   dotnet run --project legacy/tools/RenderProbe -c Release -- file.wav --raw out.f32 7.1.4 [start seconds] [length seconds] [Bear|Dodo|Apap] [degrees the head is turned to the left]
 using System.Diagnostics;
 using System.Numerics;
 using AdmBw64Player;

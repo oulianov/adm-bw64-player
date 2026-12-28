@@ -1,7 +1,7 @@
 // Transcribes the filters of the Dodo and Apap render modes from the original files they were taken from into the
-// plain files the player reads (see src/AdmBw64Player.Core/FilterFiles.cs): dodo.json, apap.json and the WAVE
+// plain files the player reads (see legacy/src/AdmBw64Player.Core/FilterFiles.cs): dodo.json, apap.json and the WAVE
 // files of Apap's impulse responses, then loads them back as the player does.
-//   dotnet run --project tools/FilterExport -c Release -- [dodo tables] [apap folder] [output folder]
+//   dotnet run --project legacy/tools/FilterExport -c Release -- [dodo tables] [apap folder] [output folder]
 // The defaults are local/dodo/tables, local/apap and local/filters of this checkout.
 using System.Text;
 using System.Text.Json;

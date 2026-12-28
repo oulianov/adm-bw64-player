@@ -40,7 +40,7 @@ public sealed class MpvPlayer : IDisposable {
 
     /// <summary>
     /// Find the mpv-cavern build: the ADMBW64_MPV environment variable, a binary shipped next to the app,
-    /// or the output of scripts/build-mpv.sh in a source checkout.
+    /// or the output of legacy/scripts/build-mpv.sh in a source checkout.
     /// </summary>
     public static string? FindExecutable() {
         string fileName = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "mpv.exe" : "mpv";

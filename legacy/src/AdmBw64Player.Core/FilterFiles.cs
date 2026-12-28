@@ -7,7 +7,7 @@ namespace AdmBw64Player;
 /// <summary>
 /// The files the Dodo and Apap render modes read their filters from, in a folder that is never part of this
 /// project (local/filters in a checkout): JSON for parameters and tables, and WAVE files of 32-bit float samples for
-/// impulse responses. Both are plain formats any platform reads; tools/FilterExport writes them from the originals.
+/// impulse responses. Both are plain formats any platform reads; legacy/tools/FilterExport writes them from the originals.
 /// </summary>
 static class FilterFiles {
     /// <summary>

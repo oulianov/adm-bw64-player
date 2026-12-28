@@ -19,6 +19,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <EmbeddedResource Include="Ear\Resources\**" />
+    <EmbeddedResource Include="..\..\..\blood\data\*" Link="Ear\Resources\%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

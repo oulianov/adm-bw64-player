@@ -1,6 +1,6 @@
 // Runs the real player without a window and at volume 0: opens a file, goes through every layout and binaural render
 // mode, and saves a picture of the window for each. Checks the whole chain (engine, renderers, window) without a sound.
-//   dotnet run --project tools/UiProbe -c Release -- file.wav output-folder
+//   dotnet run --project legacy/tools/UiProbe -c Release -- file.wav output-folder
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
