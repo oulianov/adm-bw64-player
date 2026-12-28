@@ -4,7 +4,7 @@ name: Web player
 on:
   push:
     branches: [main, blood-player]
-    paths: ["blood/**", ".github/workflows/blood-page.yml"]
+    paths: ["blood/**", ".github/workflows/blood-page.yml", ".github/actions/blood/**"]
   workflow_dispatch:
 
 permissions:
