@@ -11,7 +11,7 @@
 </div>
 
 > [!WARNING]
-> **Experimental.** The macOS app and the web page have been used by hand. The Linux and Windows builds have only been run by automated tests.
+> Experimental
 
 ADM BW64 Player renders object-based audio to headphones or loudspeakers in real time. It runs natively on macOS, Linux and Windows, and in the browser as WebAssembly. It is written in [Blood](https://github.com/anomalyco/blood).
 
@@ -33,7 +33,7 @@ To repeat it once the page is [built](#get-started):
 ```sh
 (cd blood && blood build cli --release -o ../build/adm-render)
 dotnet build legacy/tools/RenderProbe -c Release
-export ADM_PLAYER_DATA=site/data
+export ADM_PLAYER_DATA=build/site/data
 build/adm-render demo build/demo.wav --as adm
 node blood/tools/bench.mjs build/adm-render \
   legacy/tools/RenderProbe/bin/Release/net8.0/RenderProbe build/demo.wav
@@ -51,8 +51,8 @@ git submodule update --init blood/vendor/blood-media
 scripts/fetch-bear-data.sh              # impulse responses for the BEAR, 1.3 MB
 (cd blood && blood pkg fetch)
 
-blood/tools/build-desktop.sh packages   # the app, packed for this system
-blood/tools/build-site.sh site          # the web page
+blood/tools/build-desktop.sh build/packages   # the app, packed for this system
+blood/tools/build-site.sh build/site          # the web page
 ```
 
 | Platform | Needs |
@@ -74,7 +74,7 @@ Dodo and Apap read their filters from `local/filters`, or from the folder in `AD
 
 ## Command line
 
-`adm-render` renders and edits files without playing them. `ADM_PLAYER_DATA` names the folder with its data files, such as `site/data`.
+`adm-render` renders and edits files without playing them. `ADM_PLAYER_DATA` names the folder with its data files, such as `build/site/data`.
 
 ```sh
 adm-render mix.wav out.wav --to 7.1.4 --as wave24
@@ -105,7 +105,7 @@ adm-render mix.wav moved.wav --as adm --place 10,0.5,1,0
 To run the tests:
 
 ```sh
-cd blood && export ADM_PLAYER_DATA=../site/data
+cd blood && export ADM_PLAYER_DATA=../build/site/data
 blood test engine && blood test desktop
 tools/same-sound.sh
 ```
