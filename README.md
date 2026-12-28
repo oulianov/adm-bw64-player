@@ -43,7 +43,18 @@ node blood/tools/bench.mjs build/adm-render \
 
 The [web page](https://oulianov.github.io/adm-bw64-player/) needs nothing installed. It opens `.wav`, `.bw64` and `.rf64` files from your computer, and they stay there.
 
-To build the player, [install Blood](https://github.com/anomalyco/blood#get-started), then run:
+| System | Download |
+|---|---|
+| macOS 15+, Apple Silicon and Intel | [adm-player-macos.zip](https://github.com/oulianov/adm-bw64-player/releases/latest/download/adm-player-macos.zip) |
+| Windows 10/11 x86-64 | [adm-player-windows-x64.zip](https://github.com/oulianov/adm-bw64-player/releases/latest/download/adm-player-windows-x64.zip) |
+| Linux x86-64, glibc 2.38+ | [adm-player-linux-x64.tar.gz](https://github.com/oulianov/adm-bw64-player/releases/latest/download/adm-player-linux-x64.tar.gz) |
+| Linux arm64, glibc 2.38+ | [adm-player-linux-arm64.tar.gz](https://github.com/oulianov/adm-bw64-player/releases/latest/download/adm-player-linux-arm64.tar.gz) |
+
+The programs are not signed: [how to open them](https://github.com/oulianov/adm-bw64-player/releases/latest) the first time.
+
+### Build it
+
+[Install Blood](https://github.com/anomalyco/blood#get-started), then run:
 
 ```sh
 git clone git@github.com:oulianov/adm-bw64-player.git && cd adm-bw64-player
@@ -55,7 +66,7 @@ blood/tools/build-desktop.sh build/packages   # the app, packed for this system
 blood/tools/build-site.sh build/site          # the web page
 ```
 
-| Platform | Needs |
+| Platform | Needed to build |
 |---|---|
 | macOS 15+ | Xcode Command Line Tools 16.3+ |
 | Linux x86-64, arm64 | Clang 19+, a Vulkan driver, `wgpu-native` v29 in `/usr/local`, `patchelf`, and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. `zenity` to choose files |

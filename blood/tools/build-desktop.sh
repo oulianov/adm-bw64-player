@@ -44,6 +44,8 @@ case "$(uname -s)" in
         folder="$work/adm-player-windows-x64"
         mkdir -p "$folder"
         blood build desktop --release -o "$(cygpath -m "$folder/adm-player.exe")"
+        # A fresh Windows does not have the C runtime
+        cp "$(cygpath "$SYSTEMROOT")/System32/vcruntime140.dll" "$folder/"
         copy_data "$folder/data"
         rm -f "$out/adm-player-windows-x64.zip"
         (cd "$work" && 7z a -bso0 "$(cygpath -m "$out/adm-player-windows-x64.zip")" adm-player-windows-x64)
