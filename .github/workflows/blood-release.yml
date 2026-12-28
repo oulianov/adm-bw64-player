@@ -3,7 +3,7 @@ name: Desktop player
 # Builds the Blood player for every system. A tag such as v1.0.0 also makes a release of it.
 on:
   push:
-    branches: [main, blood-player]
+    branches: [main]
     tags: ["v*"]
     paths: ["blood/**", ".github/workflows/blood-release.yml", ".github/actions/blood/**"]
   pull_request:

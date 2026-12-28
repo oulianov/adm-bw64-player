@@ -28,12 +28,15 @@ ADM BW64 Player renders object-based audio to headphones or loudspeakers in real
 
 Binaural render of the 80-second, 16-channel demo on an Apple M3 Pro, in blocks of 1024 samples. Each figure is the median of 9 runs. C# is the [previous player](legacy/README.md), which runs the same algorithm and puts out the same samples. Its slowest block is its first, while .NET compiles the code.
 
+To repeat it once the page is [built](#get-started):
+
 ```sh
 (cd blood && blood build cli --release -o ../build/adm-render)
 dotnet build legacy/tools/RenderProbe -c Release
 export ADM_PLAYER_DATA=site/data
 build/adm-render demo build/demo.wav --as adm
-node blood/tools/bench.mjs build/adm-render legacy/tools/RenderProbe/bin/Release/net8.0/RenderProbe build/demo.wav
+node blood/tools/bench.mjs build/adm-render \
+  legacy/tools/RenderProbe/bin/Release/net8.0/RenderProbe build/demo.wav
 ```
 
 ## Get started
@@ -76,14 +79,15 @@ Dodo and Apap read their filters from `local/filters`, or from the folder in `AD
 ```sh
 adm-render mix.wav out.wav --to 7.1.4 --as wave24
 adm-render mix.wav out.flac --to Binaural --yaw 30 --as flac
-adm-render mix.wav moved.wav --as adm --place 10,0.5,1,0    # source 10 to the front right: x, y, z from -1 to 1
+# Source 10 to the front right: x, y and z, from -1 to 1
+adm-render mix.wav moved.wav --as adm --place 10,0.5,1,0
 ```
 
 ## Limits
 
 - Binaural needs a 48 kHz file. Other sample rates play in stereo.
 - A device with fewer channels than the chosen output gets a mix down to two.
-- The LFE channel is dropped by outputs without a subwoofer, binaural included.
+- Stereo and the BEAR leave out the LFE channel.
 - Channel lock, divergence, zone exclusion and screen-related metadata are not rendered.
 
 ## Repository

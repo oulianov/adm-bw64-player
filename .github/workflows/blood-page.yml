@@ -3,7 +3,7 @@ name: Web player
 # Builds the web version of the Blood player and puts it on GitHub Pages.
 on:
   push:
-    branches: [main, blood-player]
+    branches: [main]
     paths: ["blood/**", ".github/workflows/blood-page.yml", ".github/actions/blood/**"]
   workflow_dispatch:
 
