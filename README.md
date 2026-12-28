@@ -8,7 +8,7 @@
 
 https://github.com/user-attachments/assets/36e1b787-23ac-4fbe-ad64-a9d69ffda9a7
 
-The demo with its binaural render: put on headphones.
+The demo in its binaural render. Put on headphones and turn the sound on.
 
 </div>
 
