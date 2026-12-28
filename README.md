@@ -122,6 +122,7 @@ It needs Blood in the version `blood/workspace.blood` names, and the `blood/vend
 ```sh
 git submodule update --init blood/vendor/blood-media
 scripts/fetch-bear-data.sh
+(cd blood && blood pkg fetch)               # Blood's own packages, once
 blood/tools/build-desktop.sh packages      # the program, packed for this system
 blood/tools/build-site.sh site             # the web page: serve the folder and open it
 ```

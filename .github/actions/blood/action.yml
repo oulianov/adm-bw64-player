@@ -42,3 +42,8 @@ runs:
         if ($LASTEXITCODE -ne 0) { throw "Blood could not be installed" }
         "$env:RUNNER_TEMP\blood\bin" >> $env:GITHUB_PATH
         "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
+    - name: Fetch the packages of the lock file
+      shell: bash
+      working-directory: blood
+      run: blood pkg fetch
