@@ -2,10 +2,16 @@
 // sound go straight to the audio thread.
 import { Engine, demoSource } from "./engine.js"
 
-/** Samples per channel rendered at a time, how many blocks are kept ready, and how many at most where rendering is slow. A change is heard after these. */
+/** Samples per channel rendered at a time. */
 const BLOCK = 1024
-const MOST = 15
-let ready = 5
+/**
+ * How many blocks are kept ready beyond what the device takes at once, which on phones is four or more. A change is heard
+ * after all of them, so it begins with the most and goes down to `LEAST` more than the device turns out to need.
+ */
+const LEAST = 5, MOST = 15
+let spare = MOST, burst = 0
+/** The fewest blocks the audio thread had left since a time, counted in samples it played. */
+let fewest = Infinity, since = 0
 
 let engine, source, module, data
 let port = null
@@ -124,10 +130,11 @@ function change(index, mode) {
 }
 
 /** Forget what was rendered ahead and go on from where the engine is. */
-function restart() {
-  turn++
+function restart(next) {
+  turn = next
   first = engine.position()
-  sent = played = 0
+  sent = played = since = 0
+  fewest = Infinity
   ended = false
   port?.postMessage({ turn })
   fill()
@@ -135,6 +142,7 @@ function restart() {
 
 function fill() {
   if (!port || !info) return
+  const ready = spare + burst
   while (!ended && sent - played < BLOCK * ready) {
     const at = engine.position()
     const block = new Float32Array(BLOCK * output.channels)
@@ -144,8 +152,20 @@ function fill() {
     ended = frames < BLOCK || at + frames >= info.length
     const heard = output.fold ? folded(block, output.fold) : block
     sent += BLOCK
-    port.postMessage({ turn, at, frames, block: heard, levels, last: ended }, [heard.buffer, levels.buffer])
+    port.postMessage({ turn, at, frames, block: heard, levels, ready, last: ended }, [heard.buffer, levels.buffer])
   }
+}
+
+/** What the audio thread says it has played, and how much it has left. */
+function hear(data) {
+  if (data.turn !== turn) return
+  played = data.played
+  fewest = Math.min(fewest, data.left)
+  if (data.low) spare = MOST
+  else if (played - since < info.sampleRate * 5) return
+  else spare = Math.min(Math.max(spare + LEAST - fewest, LEAST), MOST)
+  fewest = Infinity
+  since = played
 }
 
 function folded(block, gains) {
@@ -209,7 +229,7 @@ const actions = {
     })
   },
   /** Send the sound of an output to an audio thread that plays `channels` of them. */
-  play({ to, index, mode, channels }) {
+  play({ to, turn, index, mode, channels, atOnce }) {
     const own = change(index, mode)
     // What was rendered ahead for the output before is not heard
     engine.seek(Math.min(first + played, info.length))
@@ -217,18 +237,17 @@ const actions = {
     port?.close()
     port = to
     port.onmessage = ({ data }) => {
-      if (data.turn !== turn) return
-      played = data.played
-      if (data.late) ready = Math.min(ready + 3, MOST)
+      hear(data)
       attempt(fill)
     }
-    restart()
+    burst = Math.ceil(atOnce / BLOCK)
+    restart(turn)
   },
   /** Change the output before anything plays. */
   output({ index, mode }) { change(index, mode) },
-  seek({ sample }) {
+  seek({ sample, turn }) {
     engine.seek(sample)
-    restart()
+    restart(turn)
   },
   edit({ item, numbers }) { engine.edit(item, numbers) },
   listen({ channels }) { engine.listen(channels) },

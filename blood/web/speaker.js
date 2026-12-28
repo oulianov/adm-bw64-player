@@ -1,6 +1,6 @@
 // The audio thread: plays the blocks the worker sends, in their order, and tells what it plays.
-/** Blocks to have before the sound starts, and before it goes on where the worker was too late. */
-const START = 3
+/** With fewer blocks than this left, the worker is told to keep more, and the page to leave it more time. */
+const LOW = 2
 
 class Speaker extends AudioWorkletProcessor {
   constructor() {
@@ -10,6 +10,7 @@ class Speaker extends AudioWorkletProcessor {
     this.turn = -1
     this.played = 0
     this.waiting = true
+    this.low = false
     this.port.onmessage = ({ data }) => {
       this.worker = data
       this.worker.onmessage = ({ data }) => {
@@ -20,6 +21,7 @@ class Speaker extends AudioWorkletProcessor {
           this.blocks = []
           this.at = this.played = 0
           this.waiting = true
+          this.low = false
         }
       }
     }
@@ -28,10 +30,12 @@ class Speaker extends AudioWorkletProcessor {
   process(_, [output]) {
     const channels = output.length, size = output[0].length
     let done = 0
-    if (this.blocks.length >= START || this.blocks.at(-1)?.last) this.waiting = false
+    // It starts, and goes on where the worker was too late, with all that is to be kept ready
+    const newest = this.blocks.at(-1)
+    if (newest && (newest.last || this.blocks.length >= newest.ready)) this.waiting = false
     while (done < size && !this.waiting && this.blocks.length) {
       const { block, at, frames, levels, last } = this.blocks[0]
-      if (this.at === 0) this.port.postMessage({ at, levels })
+      if (this.at === 0) this.port.postMessage({ turn: this.turn, at, levels, when: (currentFrame + done) / sampleRate })
       const length = block.length / channels
       const count = Math.min(size - done, length - this.at)
       for (let c = 0; c < channels; c++) {
@@ -44,18 +48,20 @@ class Speaker extends AudioWorkletProcessor {
         this.blocks.shift()
         this.at = 0
         this.played += length
-        this.worker.postMessage({ turn: this.turn, played: this.played })
+        this.worker.postMessage({ turn: this.turn, played: this.played, left: this.blocks.length })
         if (last) {
-          this.port.postMessage({ ended: at + frames })
+          this.port.postMessage({ turn: this.turn, ended: at + frames })
           this.waiting = true
         }
       }
     }
-    // The worker was too late for what comes after the block before
-    if (done < size && !this.waiting) {
-      this.waiting = true
-      this.worker.postMessage({ turn: this.turn, played: this.played, late: true })
+    const low = !this.waiting && this.blocks.length < LOW && !this.blocks.at(-1)?.last
+    if (low && !this.low) {
+      this.worker.postMessage({ turn: this.turn, played: this.played, left: this.blocks.length, low })
+      this.port.postMessage({ turn: this.turn, low })
     }
+    this.low = low
+    if (done < size) this.waiting = true
     return true
   }
 }

@@ -23,6 +23,8 @@ let sound = null
 let playing = false
 let volume = 1
 let position = 0, levels = new Float32Array(0)
+/** Counts the starts of the sound, and the blocks handed to the device since the last that are not heard yet. */
+let turn = 0, coming = []
 let asked = null
 let exporter = null
 
@@ -92,13 +94,17 @@ function connect() {
   node.port.postMessage(port1, [port1])
   node.port.onmessage = ({ data }) => {
     if (node !== sound?.node) return
+    if (data.turn !== turn) return
     if (data.ended !== undefined) return ended()
-    position = data.at
-    levels = data.levels
+    if (data.low) return pace.slower()
+    coming.push(data)
   }
   node.connect(gain)
   tell(channels < wanted ? `This device plays ${context.destination.maxChannelCount} channels, so ${LABELS[output]} is mixed down to 2.` : "")
-  worker.postMessage({ type: "play", to: port2, index: output, mode, channels }, [port2])
+  coming = []
+  // How many samples the device takes at once: about 90 ms of them on phones
+  const atOnce = Math.round(context.baseLatency * context.sampleRate)
+  worker.postMessage({ type: "play", to: port2, turn: ++turn, index: output, mode, channels, atOnce }, [port2])
 }
 const CHANNELS = [2, 2, 6, 8, 8, 10, 10, 12, 14, 16, 24]
 
@@ -126,7 +132,26 @@ function ended() {
 function seek(sample) {
   position = sample
   levels.fill(0)
-  worker.postMessage({ type: "seek", sample })
+  coming = []
+  worker.postMessage({ type: "seek", sample, turn: ++turn })
+}
+
+/** Bring the position and the levels to what is heard now. The device takes blocks in bursts, long before they are heard. */
+function follow() {
+  if (!playing || !coming.length) return
+  const { context } = sound
+  const { contextTime, performanceTime } = context.getOutputTimestamp()
+  const heard = Math.min(contextTime + (performance.now() - performanceTime) / 1000, context.currentTime)
+  if (coming[0].when > heard) return
+  while (coming[1]?.when <= heard) coming.shift(), rise(coming[0])
+  if (!coming[0].shown) rise(coming[0])
+  position = coming[0].at + Math.round((heard - coming[0].when) * context.sampleRate)
+}
+
+/** Show the peaks of a block, once. */
+function rise(block) {
+  block.shown = true
+  block.levels.forEach((level, i) => { levels[i] = Math.max(levels[i], level) })
 }
 
 /** Write a file with a worker of its own, while this one plays on. */
@@ -234,8 +259,53 @@ function obey() {
   for (let at = 0; at < numbers.length; at += 2 + numbers[at + 1]) actions[numbers[at]]([...numbers.subarray(at + 2, at + 2 + numbers[at + 1])])
 }
 
+/** Says when to draw. The picture gives way where the device falls behind, as the sound needs the same processor. */
+const pace = {
+  /** How many pictures a second, of 60, 30, 15 and 8. */
+  LEVELS: [60, 30, 15, 8],
+  level: 0,
+  /** When the last was drawn, and how many were since a time. Two seconds in a row with too few make it slower. */
+  drawn: 0, since: 0, count: 0, poor: 0,
+  /** When it last changed, when it last tried to be faster, and how long it waits before it does. */
+  changed: 0, tried: -Infinity, patience: 3000,
+
+  due(now) {
+    if (now - this.drawn < 600 / this.LEVELS[this.level]) return false
+    this.drawn = now
+    this.count++
+    const seconds = (now - this.since) / 1000
+    if (seconds < 1) return true
+    // Longer ones are pages that were hidden
+    const poor = playing && seconds < 3 && this.count < seconds * this.LEVELS[this.level] / 1.5
+    this.poor = poor ? this.poor + 1 : 0
+    this.since = now
+    this.count = 0
+    if (this.poor === 2) this.slower()
+    else if (this.level && !poor && now - this.changed > this.patience) {
+      this.tried = now
+      this.turn(this.level - 1)
+    }
+    return true
+  },
+
+  slower() {
+    // Each try that fails makes it wait longer for the next
+    this.patience = performance.now() - this.tried < 5000 ? Math.min(this.patience * 2, 60_000) : 3000
+    this.turn(Math.min(this.level + 1, this.LEVELS.length - 1))
+  },
+
+  turn(level) {
+    this.level = level
+    this.poor = this.count = 0
+    this.since = this.changed = performance.now()
+  }
+}
+
 let last = performance.now()
 function frame(now) {
+  requestAnimationFrame(frame)
+  if (!pace.due(now)) return
+  follow()
   const elapsed = Math.min(Math.max(now - last, 0) / 1000, 0.1)
   last = now
   lend(exports, [levels], (...at) => exports.ui_tick(handle, position, playing, ...at, elapsed))
@@ -244,7 +314,6 @@ function frame(now) {
   ui.send()
   obey()
   if (room) room.draw(scene.fill((at, size) => exports.ui_room(handle, at, size)), surface.clientWidth, surface.clientHeight, Math.min(devicePixelRatio || 1, 2))
-  requestAnimationFrame(frame)
 }
 requestAnimationFrame(frame)
 
