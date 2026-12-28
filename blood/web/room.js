@@ -122,7 +122,7 @@ void main() {
     vec3 q = (right * n.x + up * n.y - forward * n.z) * 2.3 + what.w * 7.0;
     float sea = smoothstep(0.35, 0.7, noise(q) * 0.65 + noise(q * 2.7) * 0.35);
     float sun = max(dot(n, vec3(-0.56, 0.62, 0.55)), 0.0);
-    light = (0.05 + 1.05 * pow(sun, 0.8)) * (0.52 + 0.48 * sea) * (0.4 + 1.1 * what.y);
+    light = (0.34 + 0.86 * pow(sun, 0.8)) * (0.74 + 0.26 * sea) * (0.85 + 0.5 * what.y);
   } else if (what.x == 1.0) {
     float c = cos(turned), s = sin(turned);
     vec3 from = (right * at.x + up * at.y) * 0.62 - forward * 0.8, t = forward;
@@ -206,10 +206,6 @@ void main() {
   float grain = hash(cell) - 0.5, side = 0.0, fill = 0.0;
   vec3 hue = BONE;
 
-  // Dust far behind
-  float star = hash(cell + 71.0);
-  if (star > 0.9972) side = (0.35 + 0.5 * hash(cell + 9.0));
-
   vec3 ray = normalize(forward + right * (at.x - lens.x) / lens.z + up * (at.y - lens.y) / lens.w);
   float down = (POOL_AT - eye.z) / min(ray.z, -1e-4);
   vec3 hit = eye + ray * down;
@@ -242,7 +238,7 @@ void main() {
   } else {
     // A breath of wine around the liquid
     float breath = textureLod(liquid, uv, 5.0).r * 0.10 + textureLod(liquid, uv, 6.5).r * 0.10;
-    if (breath > 0.01 && side == 0.0) { hue = WINE * 1.35; side = min(breath, 0.42); }
+    if (breath > 0.01) { hue = WINE * 1.35; side = min(breath, 0.42); }
   }
 
   vec4 dry = texelFetch(bone, ivec2(cell), 0);

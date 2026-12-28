@@ -496,7 +496,7 @@ priv fn Bone.light(b: Bone, l: Lens, x: f32, y: f32) -> f32 {
             let q = l.right.by(ax).add(l.up.by(ay)).sub(l.forward.by(nz)).by(2.3).add(v3(b.own * 7.0, b.own * 7.0, b.own * 7.0))
             let sea = rise(0.35, 0.7, noise(q) * 0.65 + noise(q.by(2.7)) * 0.35)
             let sun = std.f32.max(ax * -0.56 + ay * 0.62 + nz * 0.55, 0.0)
-            (0.05f32 + 1.05 * std.f32.exp(std.f32.ln(sun + 1e-6) * 0.8)) * (0.52f32 + 0.48 * sea) * (0.4f32 + 1.1 * b.level)
+            (0.34f32 + 0.86 * std.f32.exp(std.f32.ln(sun + 1e-6) * 0.8)) * (0.74f32 + 0.26 * sea) * (0.85f32 + 0.5 * b.level)
         },
         .Speaker => if std.f32.max(std.f32.abs(ax), std.f32.abs(ay)) < 0.62 { -1.0 } else { 0.62 },
         // A ring with four ticks
@@ -597,14 +597,9 @@ priv fn print_row(look: Look, j: u64, liquid: Sea, mirror: Sea, basin: Basin, bu
         if shore > 0.0 {
             mark = pool_mark(look, mirror, basin, ray.unit(), down, hit, shore, x, y)
         } else {
-            // Dust far behind, and a breath of wine around the liquid
-            let star = hash(i.to_f32() + 71.0, j.to_f32() + 71.0)
-            if star > 0.9972 {
-                mark.side = (0.35f32 + 0.5 * hash(i.to_f32() + 9.0, j.to_f32() + 9.0))
-            } else {
-                let breath = liquid.haze_at(x, y) * 0.10
-                if breath > 0.01 { mark = Stamp { ink: WINE.by(1.35), side: std.f32.min(breath, 0.42), film: 0.0 } }
-            }
+            // A breath of wine around the liquid
+            let breath = liquid.haze_at(x, y) * 0.10
+            if breath > 0.01 { mark = Stamp { ink: WINE.by(1.35), side: std.f32.min(breath, 0.42), film: 0.0 } }
         }
 
         let dry_at = 1000.0f32
