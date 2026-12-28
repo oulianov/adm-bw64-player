@@ -1,18 +1,16 @@
 // Renders a file with the WebAssembly engine, to compare it with the native one:
 //   node tools/wasm-render.mjs engine.wasm in.wav out [output number] [raw|adm|wave24|float|flac] [render mode number] [item,x,y,z]
-// An input called `demo` is the piece the player opens with. The data files are looked for in the folder named by ADM_PLAYER_DATA,
-// and the filters of the Dodo (1) and Apap (2) render modes in the one named by ADM_PLAYER_FILTERS.
+// An input called `demo` is the piece the player opens with. The render modes are the BEAR (0),
+// Dodo (1) and Apap (2). The data files are looked for in the folder named by ADM_PLAYER_DATA.
 import fs from "node:fs"
-import { Engine, FORMATS, demoSource } from "../web/engine.js"
+import { APAP_FILES, DODO_FILES, Engine, FORMATS, demoSource } from "../web/engine.js"
 
 const [wasm, input, output, number = "0", format = "raw", mode = "0", place] = process.argv.slice(2)
 const folder = process.env.ADM_PLAYER_DATA ?? "data"
 const out = fs.openSync(output, "w")
 const sink = { write: (at, data) => fs.writeSync(out, data, 0, data.length, at) }
 const load = (name) => new Uint8Array(fs.readFileSync(`${folder}/${name}`))
-const data = { common: load("2094_common_definitions.xml"), design: load("Design_5200_100_random.dat"), bear: load("default_small.tf"), filters: [] }
-const filters = process.env.ADM_PLAYER_FILTERS
-if (filters) for (const name of fs.readdirSync(filters).filter((name) => /\.(json|wav)$/.test(name))) data.filters.push([name, new Uint8Array(fs.readFileSync(`${filters}/${name}`))])
+const data = { common: load("2094_common_definitions.xml"), design: load("Design_5200_100_random.dat"), bear: load("default_small.tf"), filters: [...DODO_FILES, ...APAP_FILES].map((name) => [name, load(`filters/${name}`)]) }
 const module = new WebAssembly.Module(fs.readFileSync(wasm))
 const file = input === "demo" ? null : fs.openSync(input)
 const source = file ? { size: fs.fstatSync(file).size, read: (at, into) => fs.readSync(file, into, 0, into.length, at) } : demoSource(module, data.common)

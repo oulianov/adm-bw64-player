@@ -1,5 +1,5 @@
-// Port of the C# player's FilterFiles.cs: reads the filters of the Dodo and Apap render modes from files that are never
-// part of the repository. A mode is described by a JSON file, with its impulse responses in WAVE files next to it.
+// Port of the C# player's FilterFiles.cs: reads the filters of the Dodo and Apap render modes from the files in
+// data/filters. A mode is described by a JSON file, with its impulse responses in WAVE files next to it.
 namespace ear
 
 /// Which renderer makes the binaural output.

@@ -12,19 +12,13 @@ cd "$(dirname "$0")/.."
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-copy_data() {
-    mkdir -p "$1"
-    resources=data
-    cp $resources/2094_common_definitions.xml $resources/Design_5200_100_random.dat ../build/bear/default_small.tf "$1/"
-}
-
 case "$(uname -s)" in
     Darwin)
         app="$work/ADM BW64 Player.app/Contents"
         mkdir -p "$app/MacOS"
         for cpu in arm64 x64; do blood build desktop --target macos-$cpu --release -o "$work/$cpu"; done
         lipo -create "$work/arm64" "$work/x64" -output "$app/MacOS/adm-player"
-        copy_data "$app/Resources/data"
+        tools/copy-data.sh "$app/Resources/data"
         sed "s/VERSION/$version/" desktop/Info.plist > "$app/Info.plist"
         codesign --force --sign - "$work/ADM BW64 Player.app"
         ditto -c -k --keepParent "$work/ADM BW64 Player.app" "$out/adm-player-macos.zip"
@@ -37,7 +31,7 @@ case "$(uname -s)" in
         # The renderer of the window comes along; everything else is part of a desktop
         cp /usr/local/lib/libwgpu_native.so "$folder/lib/"
         patchelf --set-rpath '$ORIGIN/lib' "$folder/adm-player"
-        copy_data "$folder/data"
+        tools/copy-data.sh "$folder/data"
         tar -czf "$out/adm-player-linux-$cpu.tar.gz" -C "$work" "adm-player-linux-$cpu"
         ;;
     *)
@@ -46,7 +40,7 @@ case "$(uname -s)" in
         blood build desktop --release -o "$(cygpath -m "$folder/adm-player.exe")"
         # A fresh Windows does not have the C runtime
         cp "$(cygpath "$SYSTEMROOT")/System32/vcruntime140.dll" "$folder/"
-        copy_data "$folder/data"
+        tools/copy-data.sh "$folder/data"
         rm -f "$out/adm-player-windows-x64.zip"
         (cd "$work" && 7z a -bso0 "$(cygpath -m "$out/adm-player-windows-x64.zip")" adm-player-windows-x64)
         ;;

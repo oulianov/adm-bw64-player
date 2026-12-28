@@ -53,8 +53,7 @@ jobs:
       - name: Test
         working-directory: blood
         run: |
-          mkdir -p "$RUNNER_TEMP/data"
-          cp data/2094_common_definitions.xml data/Design_5200_100_random.dat ../build/bear/default_small.tf "$RUNNER_TEMP/data/"
+          tools/copy-data.sh "$RUNNER_TEMP/data"
           export ADM_PLAYER_DATA="$RUNNER_TEMP/data"
           blood test engine
           blood test desktop
@@ -64,6 +63,16 @@ jobs:
           version=0.0.0
           case "$GITHUB_REF" in refs/tags/v*) version="${GITHUB_REF_NAME#v}" ;; esac
           blood/tools/build-desktop.sh packages "$version"
+
+      # Only for a release, or when started by hand: Apple takes some minutes
+      - name: Sign the macOS app
+        if: runner.os == 'macOS' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+        env:
+          MACOS_DEVELOPER_ID_CERTIFICATE_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_CERTIFICATE_BASE64 }}
+          MACOS_DEVELOPER_ID_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: blood/tools/sign-macos.sh packages/adm-player-macos.zip
 
       - name: Open the window
         run: |

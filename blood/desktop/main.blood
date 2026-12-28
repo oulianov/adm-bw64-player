@@ -25,27 +25,14 @@ priv fn read_data(name: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, System 
     []
 }
 
-/// The filters of the Dodo and Apap render modes, which do not come with the player: those in ADM_PLAYER_FILTERS, or else
-/// in local/filters of the checkout the player is in.
+/// The filters of the Dodo and Apap render modes.
 priv fn read_filters() -> Vec<ear.FilterFile> needs { std.sys.Fs, std.sys.Env, System } {
-    let places: Vec<str> = []
-    if std.sys.Env.var("ADM_PLAYER_FILTERS") is .Some(named) { places.push(named) }
-    let own: Vec<u8> = Vec.filled(4096, 0)
-    let length = System.own_path(mut own)
-    let folder = std.text.from_utf8_lossy(own[0..length])
-    while folder.len() > name_of(folder).len() {
-        folder = folder[0..folder.len() - name_of(folder).len() - 1].clone()
-        places.push("$folder/local/filters")
+    let files: Vec<ear.FilterFile> = []
+    for name in ear.FILTER_FILES {
+        let contents = read_data("filters/$name")
+        if !contents.is_empty() { files.push(ear.FilterFile { name: name.clone(), contents }) }
     }
-    for place in places {
-        let files: Vec<ear.FilterFile> = []
-        for name in ear.FILTER_FILES {
-            let contents = std.sys.Fs.read("$place/$name") catch { _ => continue }
-            files.push(ear.FilterFile { name: name.clone(), contents })
-        }
-        if !files.is_empty() { return files }
-    }
-    []
+    files
 }
 
 /// What the window keeps besides the model.

@@ -34,7 +34,7 @@ EBU ADM Renderer (Recommendation ITU-R BS.2127), headphones with the BEAR, the B
   `/rotation`, `/SceneRotator/quaternions` and others).
 - **Binaural render.** Headphones are rendered with the BEAR. Two more, experimental modes appear in the list only
   when their filters exist on the machine, as `dodo.json` or `apap.json` (with its WAVE files) in a
-  `local/filters` folder; that folder is never part of this repository.
+  `local/filters` folder, such as a copy of [`blood/data/filters`](../blood/data/filters/).
 - **Before and after.** Add the mix the file was made from (an mp3, a FLAC...) and a switch plays it in place
   of the render, at the same position and without a gap.
 - **Waveforms.** Two scrolling panels show the channels feeding the output (the file's own, or the original's

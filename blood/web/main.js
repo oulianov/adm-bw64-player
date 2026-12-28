@@ -7,7 +7,7 @@ const LABELS = ["Binaural", "Stereo", "5.1", "7.1", "5.1.2", "5.1.4", "7.1.2", "
 const MODES = ["", " Dodo", " Apap"]
 const DEMO = "Orbit"
 /** As in player/model.blood. */
-const LINKS = ["https://github.com/anomalyco/blood", "https://github.com/oulianov/adm-bw64-player"]
+const LINKS = ["https://github.com/anomalyco/blood", "https://github.com/oulianov/adm-bw64-player", "https://github.com/oulianov/adm-bw64-player/releases/latest"]
 
 const surface = document.getElementById("surface")
 const picker = document.getElementById("picker")
@@ -29,6 +29,8 @@ let asked = null
 let exporter = null
 
 const tell = (text) => lend(exports, [encode(text)], (...at) => exports.ui_notice(handle, ...at))
+/** Say which render modes there are. */
+const offer = (modes) => lend(exports, [modes], (...at) => exports.ui_modes(handle, ...at))
 const writing = (state, done = 0, text = "") => lend(exports, [encode(text)], (...at) => exports.ui_writing(handle, state, done, ...at))
 
 const worker = new Worker(new URL("worker.js", import.meta.url), { type: "module" })
@@ -38,6 +40,7 @@ worker.onmessage = ({ data }) => {
   if (data.type === "loaded") return load(null)
   if (data.type === "opened") return opened(data)
   if (data.type === "notice") return tell(data.text)
+  if (data.type === "modes") return offer(data.modes)
   if (data.type === "failed") {
     if (data.during === "open") asked = null
     else pause()
@@ -58,7 +61,7 @@ async function opened({ info, container, axml, chna, common, modes }) {
   levels = new Float32Array(info.channels)
   const numbers = Float64Array.of(info.sampleRate, info.channels, info.length, info.bits, info.isFloat ? 1 : 0, info.mask)
   lend(exports, [encode(name), axml, chna, common, encode(container), numbers], (...at) => exports.ui_show_file(handle, ...at))
-  lend(exports, [modes], (...at) => exports.ui_modes(handle, ...at))
+  offer(modes)
   if (sound && sound.context.sampleRate !== info.sampleRate) {
     await sound.context.close()
     sound = null
@@ -174,7 +177,7 @@ function save(format, index, mode) {
       writing(1, data.done)
     } else if (data.type === "failed") {
       finish(3, data.message)
-    } else {
+    } else if (data.type === "written") {
       const link = document.createElement("a")
       link.href = URL.createObjectURL(data.blob)
       link.download = data.name

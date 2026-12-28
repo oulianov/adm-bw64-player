@@ -25,17 +25,13 @@ priv fn test_data() -> ear.EngineData needs { std.sys.Fs, std.sys.Env } fails { 
     let folder = std.sys.Env.var("ADM_PLAYER_DATA") ?? fail std.NotFound {}
     ear.EngineData {
         common_definitions: std.sys.Fs.read("$folder/2094_common_definitions.xml")?, design: std.sys.Fs.read("$folder/Design_5200_100_random.dat")?
-        bear: std.sys.Fs.read("$folder/default_small.tf")?, filters: test_filters()
+        bear: std.sys.Fs.read("$folder/default_small.tf")?, filters: test_filters(folder)?
     }
 }
 
-/// The filters of the Dodo and Apap render modes, which are not on every machine.
-priv fn test_filters() -> Vec<ear.FilterFile> needs { std.sys.Fs } {
+priv fn test_filters(folder: str) -> Vec<ear.FilterFile> needs { std.sys.Fs } fails { std.sys.IoError } {
     let files: Vec<ear.FilterFile> = []
-    for name in ear.FILTER_FILES {
-        let contents = std.sys.Fs.read("../local/filters/$name") catch { _ => continue }
-        files.push(ear.FilterFile { name: name.clone(), contents })
-    }
+    for name in ear.FILTER_FILES { files.push(ear.FilterFile { name: name.clone(), contents: std.sys.Fs.read("$folder/filters/$name")? }) }
     files
 }
 

@@ -18,7 +18,8 @@ The demo in its binaural render. Put on headphones and turn the sound on.
 ADM BW64 Player renders object-based audio to headphones or loudspeakers in real time. It runs natively on macOS, Linux and Windows, and in the browser as WebAssembly. It is written in [Blood](https://github.com/anomalyco/blood).
 
 - **Movable sources.** Drag a source in the room, or set its position, gain, size and diffuseness. It can keep the movement stored in the file or stand still.
-- **EBU renderers.** Loudspeakers follow Recommendation ITU-R BS.2127. Headphones use the BEAR (EBU Tech 3396), which turns with your head. Both are ports of the [EAR Production Suite](https://github.com/ebu/ear-production-suite), with no limiter, equaliser or loudness matching added.
+- **EBU renderers.** Loudspeakers follow Recommendation ITU-R BS.2127. Headphones can use the BEAR (EBU Tech 3396), which turns with your head. Both are ports of the [EAR Production Suite](https://github.com/ebu/ear-production-suite), with no limiter, equaliser or loudness matching added.
+- **3 binaural renders.** Dodo, which it starts with, Apap and the BEAR. Switch between them while it plays.
 - **Same samples everywhere.** Every build renders the demo on macOS, Linux x86-64, Linux arm64 and Windows, and fails if one sample differs.
 - **Metadata inspector.** It shows every element of the file's ADM metadata with its XML.
 - **Export.** Write an ADM BW64 file with your changes in its metadata and its audio untouched, or a render as 24-bit WAVE, float WAVE or FLAC.
@@ -52,7 +53,7 @@ The [web page](https://oulianov.github.io/adm-bw64-player/) needs nothing instal
 | Linux x86-64, glibc 2.38+ | [adm-player-linux-x64.tar.gz](https://github.com/oulianov/adm-bw64-player/releases/latest/download/adm-player-linux-x64.tar.gz) |
 | Linux arm64, glibc 2.38+ | [adm-player-linux-arm64.tar.gz](https://github.com/oulianov/adm-bw64-player/releases/latest/download/adm-player-linux-arm64.tar.gz) |
 
-The programs are not signed: [how to open them](https://github.com/oulianov/adm-bw64-player/releases/latest) the first time.
+The macOS app is signed. The others are not: [how to open them](https://github.com/oulianov/adm-bw64-player/releases/latest) the first time.
 
 ### Build it
 
@@ -75,23 +76,14 @@ blood/tools/build-site.sh build/site          # the web page
 | Windows 10/11 x86-64 | Clang 16+, Visual Studio Build Tools, Git Bash. Run `blood/tools/windows-packages.sh` in place of `blood pkg fetch` |
 | Web page | Clang with the `wasm32` target, `wasm-ld` |
 
-## Binaural renders
-
-| Render | Available |
-|---|---|
-| BEAR | Always |
-| Dodo | With `dodo.json`, and then the default |
-| Apap | With `apap.json` and its WAVE files |
-
-Dodo and Apap read their filters from `local/filters`, or from the folder in `ADM_PLAYER_FILTERS`. The filters are not part of this repository, the app or the web page.
-
 ## Command line
 
 `adm-render` renders and edits files without playing them. `ADM_PLAYER_DATA` names the folder with its data files, such as `build/site/data`.
 
 ```sh
 adm-render mix.wav out.wav --to 7.1.4 --as wave24
-adm-render mix.wav out.flac --to Binaural --yaw 30 --as flac
+adm-render mix.wav out.flac --to Binaural --mode dodo --as flac
+adm-render mix.wav turned.flac --to Binaural --mode bear --yaw 30 --as flac
 # Source 10 to the front right: x, y and z, from -1 to 1
 adm-render mix.wav moved.wav --as adm --place 10,0.5,1,0
 ```
@@ -123,4 +115,4 @@ blood test engine && blood test desktop
 tools/same-sound.sh
 ```
 
-Pushes to `main` build and test the app on every platform and publish the page. A tag such as `v1.0.0` makes a release.
+Pushes to `main` build and test the app on every platform and publish the page. A tag such as `v1.0.0` makes a release, for which [`sign-macos.sh`](blood/tools/sign-macos.sh) signs the macOS app with the secrets it lists.

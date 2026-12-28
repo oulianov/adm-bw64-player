@@ -1,6 +1,6 @@
 // Renders the sound ahead of what is played, or writes a file. The page talks to it with messages, and the blocks of
 // sound go straight to the audio thread.
-import { Engine, demoSource } from "./engine.js"
+import { APAP_FILES, DODO_FILES, Engine, demoSource } from "./engine.js"
 
 /** Samples per channel rendered at a time. */
 const BLOCK = 1024
@@ -96,12 +96,9 @@ class Target {
 }
 const PAGE = 1 << 20
 
-/**
- * What the Dodo and Apap render modes are read from, `FILTER_FILES` of the engine. They are not published, so a page has them
- * only when it is served from the machine they are on.
- */
-const FILTERS = ["dodo.json", "apap.json", "apap-head.wav", "apap-early.wav", "apap-late.wav"]
-const LOCAL = ["localhost", "127.0.0.1"].includes(self.location.hostname)
+/** The number of the Apap render mode, and what comes to pass once its files are there. */
+const APAP = 2
+let apap
 
 async function load(base) {
   const get = async (name) => {
@@ -109,15 +106,23 @@ async function load(base) {
     if (!answer.ok) throw new Error(`${name} did not load.`)
     return answer
   }
-  const filter = (name) => get(`filters/${name}`).then((answer) => answer.arrayBuffer()).then((buffer) => [name, new Uint8Array(buffer)], () => null)
-  const [filters, compiled, common, design, bear] = await Promise.all([
-    Promise.all((LOCAL ? FILTERS : []).map(filter)),
+  const read = async (name) => new Uint8Array(await (await get(`data/${name}`)).arrayBuffer())
+  const filters = (names) => Promise.all(names.map(async (name) => [name, await read(`filters/${name}`)]))
+  const [dodo, compiled, common, design, bear] = await Promise.all([
+    filters(DODO_FILES),
     get("engine.wasm").then((answer) => answer.arrayBuffer()).then((bytes) => WebAssembly.compile(bytes)),
-    ...["2094_common_definitions.xml", "Design_5200_100_random.dat", "default_small.tf"].map((name) =>
-      get(`data/${name}`).then((answer) => answer.arrayBuffer()).then((buffer) => new Uint8Array(buffer)))
+    ...["2094_common_definitions.xml", "Design_5200_100_random.dat", "default_small.tf"].map(read)
   ])
   module = compiled
-  data = { common, design, bear, filters: filters.filter(Boolean) }
+  data = { common, design, bear, filters: dodo }
+  // These are larger than all the rest, so the player opens without them
+  apap = filters(APAP_FILES).then((files) => {
+    data.filters.push(...files)
+    if (!engine) return
+    engine.filters(files)
+    postMessage({ type: "modes", modes: engine.modes() })
+  })
+  apap.catch(() => postMessage({ type: "notice", text: "The Apap render mode did not load." }))
 }
 
 /** Open a file, or the demo when there is none, with a new engine. The one before stays when it cannot be opened. */
@@ -271,6 +276,7 @@ let stopped = false
 /** Write the file as edited, or an output of it. This worker does nothing else. */
 async function write({ file, name, format, index, mode, edits, label }) {
   const [ending, type] = TYPES[format]
+  if (index === 0 && mode === APAP) await apap
   const target = await Target.open(`export.${ending}`)
   try {
     open(file, index, mode, { sink: target })

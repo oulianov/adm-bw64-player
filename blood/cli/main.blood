@@ -5,8 +5,7 @@
 /// the scene, counted from 0, at a place in the room, and `--shift` moves it by a distance. `none` writes nothing, and tells
 /// how long reading the file and rendering it took (tools/bench.mjs).
 /// An input called `demo` is the piece the player opens with.
-/// The data files are looked for in the folder named by ADM_PLAYER_DATA, and the filters of the Dodo and Apap render modes
-/// in the one named by ADM_PLAYER_FILTERS.
+/// The data files are looked for in the folder named by ADM_PLAYER_DATA.
 namespace cli_player
 
 pub fn main() -> u8 {
@@ -82,9 +81,7 @@ priv fn run() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         design: read_data(folder, "Design_5200_100_random.dat")?
         bear: read_data(folder, "default_small.tf")?
     }
-    if std.sys.Env.var("ADM_PLAYER_FILTERS") is .Some(filters) {
-        for name in ear.FILTER_FILES { data.filters.push(ear.FilterFile { name: name.clone(), contents: read_data(filters, name)? }) }
-    }
+    for name in ear.FILTER_FILES { data.filters.push(ear.FilterFile { name: name.clone(), contents: read_data(folder, "filters/$name")? }) }
     let .Some(output) = ear.Output.named(options.output) else { fail ear.AdmError.Invalid { message: "There is no output ${options.output}." } }
     if args[0] == "demo" {
         let song = demo.Song.new(data.common_definitions)?

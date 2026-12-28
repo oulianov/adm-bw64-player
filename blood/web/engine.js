@@ -5,6 +5,9 @@ const text = new TextDecoder()
 const bytes = new TextEncoder()
 
 export const FORMATS = { adm: 0, wave24: 1, float: 2, flac: 3 }
+/** What the Dodo and Apap render modes are read from, `FILTER_FILES` of the engine. */
+export const DODO_FILES = ["dodo.json"]
+export const APAP_FILES = ["apap.json", "apap-head.wav", "apap-early.wav", "apap-late.wav"]
 
 /** Copy arrays into a module for the length of a call, which gets where each is and its length. */
 export function lend({ blood_alloc, blood_free, memory }, parts, call) {
@@ -81,12 +84,17 @@ export class Engine {
     if (!good) throw new Error(this.message() || "The engine stopped.")
   }
 
+  /** Hand over files of the render modes, each with its name. The mode of files that come later can be chosen from then on. */
+  filters(files) {
+    for (const [name, contents] of files) this.lend([bytes.encode(name), contents], (...at) => this.exports.engine_filter(this.handle, ...at))
+  }
+
   /**
-   * `data` holds the files `common`, `design` and `bear`, and in `filters` those of the other render modes by name.
+   * `data` holds the files `common`, `design` and `bear`, and in `filters` those of the other render modes.
    * `reach` is how many blocks `back` can go back over.
    */
   open(data, output, mode, reach = 0) {
-    for (const [name, contents] of data.filters) this.lend([bytes.encode(name), contents], (...at) => this.exports.engine_filter(this.handle, ...at))
+    this.filters(data.filters)
     this.check(this.lend([data.common, data.design, data.bear], (...at) => this.exports.engine_open(this.handle, ...at, output, mode, reach)))
     const [sampleRate, channels, length, bits, isFloat, mask] = this.info()
     return { sampleRate, channels, length, bits, isFloat: isFloat !== 0, mask }

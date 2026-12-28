@@ -25,7 +25,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
             }
             v.row("middle", ui.Box { h: .Fill, justify: .End }) { mut v =>
                 let beside = m.panel && !m.scene.is_empty()
-                if !beside || m.width >= WIDE { credit(mut v) }
+                if !beside || m.width >= WIDE { credit(m, mut v) }
                 if beside { panel(m, mut v) }
             }
             if !m.scene.is_empty() { transport(m, mut v, vp.w) }
@@ -40,7 +40,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
 }
 
 /// What the player is made with and where it comes from, in the corner.
-priv fn credit(mut v: ui.View<Msg>) {
+priv fn credit(m: Model, mut v: ui.View<Msg>) {
     v.col("corner", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
         v.row("credit", ui.Box { w: .Hug, h: .Hug, gap: 12.0 }) { mut v =>
             let style = v.style(ui.Style {
@@ -49,6 +49,14 @@ priv fn credit(mut v: ui.View<Msg>) {
             })
             v.button_box("blood", "Made with Blood", .Hug, .Hug, style, .Visit { link: 0 })
             v.button_box("source", "GitHub", .Hug, .Hug, style, .Visit { link: 1 })
+            // The app has its room drawn by the player, and the page draws its own
+            if !m.draws_room {
+                let button = v.style(ui.Style {
+                    font: ui.Font.aligned(11.0, ui.FACE_MONO, .Center), pad: ui.Insets.xy(10.0, 3.0), radius: 3.0
+                    color: .Some(ui.Color.from_rgb(TEXT, 1.0)), bg: .Some(white(0.14)), hover_bg: .Some(white(0.24))
+                })
+                v.button_box("download", "Download app", .Hug, .Hug, button, .Visit { link: 2 })
+            }
         }
     }
 }

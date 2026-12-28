@@ -601,5 +601,7 @@ pub const QUIETEST: f64 = -40.0
 /// Width of the panel, and the narrowest window that has room for it next to the room.
 pub const PANEL: f64 = 344.0
 pub const WIDE: f64 = 860.0
-/// Blood, and this player. The page has them too, in web/main.js.
-pub const LINKS: [str; 2] = ["https://github.com/anomalyco/blood", "https://github.com/oulianov/adm-bw64-player"]
+/// Blood, this player, and the apps to download. The page has them too, in web/main.js.
+pub const LINKS: [str; 3] = [
+    "https://github.com/anomalyco/blood", "https://github.com/oulianov/adm-bw64-player", "https://github.com/oulianov/adm-bw64-player/releases/latest"
+]
