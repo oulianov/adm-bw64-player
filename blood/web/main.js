@@ -6,6 +6,8 @@ import { Room } from "./room.js"
 const LABELS = ["Binaural", "Stereo", "5.1", "7.1", "5.1.2", "5.1.4", "7.1.2", "7.1.4", "9.1.4", "9.1.6", "22.2"]
 const MODES = ["", " Dodo", " Apap"]
 const DEMO = "Orbit"
+/** As in player/model.blood. */
+const LINKS = ["https://github.com/anomalyco/blood", "https://github.com/oulianov/adm-bw64-player"]
 
 const surface = document.getElementById("surface")
 const picker = document.getElementById("picker")
@@ -195,7 +197,8 @@ const actions = [
     exporter?.terminate()
     exporter = null
     writing(0)
-  }
+  },
+  ([link]) => window.open(LINKS[link], "_blank", "noopener")
 ]
 
 /** Memory of the module that is filled each frame. */

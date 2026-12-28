@@ -46,4 +46,4 @@ runs:
     - name: Fetch the packages of the lock file
       shell: bash
       working-directory: blood
-      run: blood pkg fetch
+      run: if [ "$RUNNER_OS" = Windows ]; then tools/windows-packages.sh; else blood pkg fetch; fi

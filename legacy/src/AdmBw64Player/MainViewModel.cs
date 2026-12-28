@@ -117,7 +117,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable {
 
     // The lists for each combination of data found (1 for Dodo's, 2 for Apap's), and the mode of each of their entries
     static readonly IReadOnlyList<string>[] renderModeNames = [
-        ["BEAR"], ["BEAR", "Dodo (approximate)"], ["BEAR", "Apap (approximate)"], ["BEAR", "Dodo (approximate)", "Apap (approximate)"],
+        ["BEAR"], ["BEAR", "Dodo"], ["BEAR", "Apap"], ["BEAR", "Dodo", "Apap"],
     ];
     static readonly RenderMode[][] renderModeSets = [
         [RenderMode.Bear], [RenderMode.Bear, RenderMode.Dodo], [RenderMode.Bear, RenderMode.Apap], [RenderMode.Bear, RenderMode.Dodo, RenderMode.Apap],

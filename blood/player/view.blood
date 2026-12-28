@@ -24,7 +24,9 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
                 v.row("notice", ui.Box { w: .Hug, max_w: 640.0, style }) { mut v => say(mut v, "text", m.notice, 13.0, 0xfecaca) }
             }
             v.row("middle", ui.Box { h: .Fill, justify: .End }) { mut v =>
-                if m.panel && !m.scene.is_empty() { panel(m, mut v) }
+                let beside = m.panel && !m.scene.is_empty()
+                if !beside || m.width >= WIDE { credit(mut v) }
+                if beside { panel(m, mut v) }
             }
             if !m.scene.is_empty() { transport(m, mut v, vp.w) }
         }
@@ -34,6 +36,20 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
         v.key(.Right, ui.Mods {}, .Skip { seconds: 5.0 })
         v.key(.Escape, ui.Mods {}, .Deselect)
         v.key(.Char { ch: 111 }, ui.Mods { cmd: true }, .Open)
+    }
+}
+
+/// What the player is made with and where it comes from, in the corner.
+priv fn credit(mut v: ui.View<Msg>) {
+    v.col("corner", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+        v.row("credit", ui.Box { w: .Hug, h: .Hug, gap: 12.0 }) { mut v =>
+            let style = v.style(ui.Style {
+                font: ui.Font.sized(11.0, ui.FACE_MONO), pad: ui.Insets.xy(4.0, 3.0), radius: 3.0
+                color: .Some(ui.Color.from_rgb(QUIET, 1.0)), hover_color: .Some(ui.Color.from_rgb(TEXT, 1.0)), hover_bg: .Some(white(0.08))
+            })
+            v.button_box("blood", "Made with Blood", .Hug, .Hug, style, .Visit { link: 0 })
+            v.button_box("source", "GitHub", .Hug, .Hug, style, .Visit { link: 1 })
+        }
     }
 }
 

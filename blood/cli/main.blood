@@ -1,8 +1,9 @@
 /// Command line of the player:
-///   adm-render in.wav out [--to 7.1.4] [--as adm|wave24|float|flac|raw] [--start s] [--length s] [--yaw degrees]
+///   adm-render in.wav out [--to 7.1.4] [--as adm|wave24|float|flac|raw|none] [--start s] [--length s] [--yaw degrees]
 ///              [--mode bear|dodo|apap] [--place item,x,y,z] [--shift item,x,y,z]
 /// `raw` writes bare 32-bit float samples, and is the only one that takes a start and a length. `--place` puts an item of
-/// the scene, counted from 0, at a place in the room, and `--shift` moves it by a distance.
+/// the scene, counted from 0, at a place in the room, and `--shift` moves it by a distance. `none` writes nothing, and tells
+/// how long the blocks took (tools/bench.mjs).
 /// An input called `demo` is the piece the player opens with.
 /// The data files are looked for in the folder named by ADM_PLAYER_DATA, and the filters of the Dodo and Apap render modes
 /// in the one named by ADM_PLAYER_FILTERS.
@@ -73,7 +74,7 @@ priv fn parse(args: Vec<str>) -> Options fails { ear.AdmError } {
 
 priv fn run() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { ear.AdmError, media.core.Error } {
     let args = std.os.args()
-    if args.len() < 2 { fail ear.AdmError.Invalid { message: "usage: adm-render in.wav out [--to 7.1.4] [--as adm|wave24|float|flac|raw] [--start s] [--length s] [--yaw degrees] [--mode bear|dodo|apap] [--place item,x,y,z] [--shift item,x,y,z]" } }
+    if args.len() < 2 { fail ear.AdmError.Invalid { message: "usage: adm-render in.wav out [--to 7.1.4] [--as adm|wave24|float|flac|raw|none] [--start s] [--length s] [--yaw degrees] [--mode bear|dodo|apap] [--place item,x,y,z] [--shift item,x,y,z]" } }
     let options = parse(args)?
     let folder = std.sys.Env.var("ADM_PLAYER_DATA") ?? "data"
     let data = ear.EngineData {
@@ -108,6 +109,7 @@ priv fn render(data: ear.EngineData, output: ear.Output, options: Options) needs
         std.sys.Stdio.eprintln("${session.output.name}: ${speed(seconds, started)}")
         return
     }
+    if options.format == "none" { return time_blocks(mut session)? }
     let format = match options.format {
         "adm" => ear.ExportFormat.Adm,
         "wave24" => ear.ExportFormat.Wave24,
@@ -125,6 +127,27 @@ priv fn render(data: ear.EngineData, output: ear.Output, options: Options) needs
 priv fn speed(seconds: f64, started: u64) -> str needs { std.sys.Clock } {
     let spent = (std.sys.Clock.now() - started).to_f64() / 1e9
     "${std.text.fmt_f64_fixed(seconds, 2)} seconds of audio in ${std.text.fmt_f64_fixed(spent, 2)}, ${std.text.fmt_f64_fixed(seconds / spent, 0)} times real time"
+}
+
+/// Render everything, telling when the first block is there, then how many times faster than it plays that went and how
+/// many milliseconds the slowest block took.
+priv fn time_blocks(mut session: ear.Session) needs { media.io.Source, std.sys.Stdio, std.sys.Clock } fails { ear.AdmError, media.core.Error } {
+    let block: Vec<f32> = Vec.filled(ear.RENDER_BLOCK * session.channels(), 0.0)
+    let started = std.sys.Clock.now()
+    let last = started
+    let slowest: u64 = 0
+    let total: u64 = 0
+    loop {
+        let got = session.read(mut block)?
+        if got == 0 { break }
+        let now = std.sys.Clock.now()
+        if total == 0 { std.sys.Stdio.eprintln("first") }
+        slowest = std.num.max(slowest, now - last)
+        total += got
+        last = std.sys.Clock.now()
+    }
+    let speed = total.to_f64() / session.file.sample_rate.to_f64() / ((last - started).to_f64() / 1e9)
+    std.sys.Stdio.eprintln("$speed ${slowest.to_f64() / 1e6}")
 }
 
 priv fn write_raw(mut session: ear.Session, options: Options) -> f64 needs { media.io.Source, media.io.Sink } fails { ear.AdmError, media.core.Error } {

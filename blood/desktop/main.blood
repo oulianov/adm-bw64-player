@@ -1,5 +1,6 @@
 /// The window of the player: adm-player [file.wav] [--play] [--silent] [--picture file.png]
-/// `--silent` starts with the volume at zero, and `--picture` writes what the window shows after 5 seconds and closes it.
+/// `--silent` starts with the volume at zero, and `--picture` writes what the window shows after 5 seconds and
+/// closes it, except on Linux, where a window cannot be read.
 namespace desktop
 
 pub fn main() -> u8 {
@@ -95,7 +96,7 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdi
         let writing = fork { write_loop(data, jobs, progress, stop) }
         let _ = orders.send(Order.Open { choice: first })
         let app = App { model: player.Model.new(true) }
-        app.model.modes = data.modes()
+        app.model.offer(data.modes())
         if silent { app.model.handle(.Volume { gain: 0.0 }) }
         let window = ui.app.Runner.open<u8, player.Msg>()
         let last = std.sys.Clock.now()
@@ -248,8 +249,25 @@ priv fn App.obey(mut a: App, command: player.Command, orders: std.sync.Channel<O
             std.sync.Shared.with(stop) { s => s.store(true, .Release) }
             return
         },
+        .Visit { link } => {
+            visit(player.LINKS[link])
+            return
+        },
     }
     let _ = orders.send(order)
+}
+
+/// Show an address in the browser.
+priv fn visit(address: str) needs { ui.desktop.Host, std.sys.Process } {
+    ui.desktop.open_url(address) catch {
+        // Linux
+        ui.desktop.Error.Unsupported => {
+            let command = std.sys.command("xdg-open")
+            std.sys.arg(mut command, address.clone())
+            let _ = std.sys.run_bytes(command, 4096) catch { _ => return }
+        },
+        _ => {},
+    }
 }
 
 priv fn App.ask_what_to_open(mut a: App) -> Option<str> needs { ui.desktop.Host, std.sys.Process } {

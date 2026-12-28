@@ -22,6 +22,8 @@ pub enum Command {
     /// Let the listener choose where to write, then write the file with its edits, or an output of it.
     Export { format: u64, output: u64, mode: ear.RenderMode }
     StopExport
+    /// Show one of `LINKS` in the browser.
+    Visit { link: u64 }
 }
 
 /// What there is to know about a file besides its scene.
@@ -161,6 +163,7 @@ pub enum Msg {
     ExportMode { mode: ear.RenderMode }
     Export
     StopExport
+    Visit { link: u64 }
 }
 
 /// Formats to export to, in the order of `ear.ExportFormat`.
@@ -564,7 +567,15 @@ pub fn Model.handle(mut m: Model, msg: Msg) {
         .ExportMode { mode } => m.export_mode = mode,
         .Export => m.command(Command.Export { format: m.export_format, output: m.export_output, mode: m.export_mode }),
         .StopExport => m.command(Command.StopExport),
+        .Visit { link } => m.command(Command.Visit { link }),
     }
+}
+
+/// Say which binaural renders there are. The first time, Dodo is chosen where it is one of them.
+pub fn Model.offer(mut m: Model, move modes: Vec<ear.RenderMode>) {
+    let first = m.modes.is_empty()
+    m.modes = modes
+    if first && m.modes.contains(ear.RenderMode.Dodo) { m.handle(.Mode { mode: ear.RenderMode.Dodo }) }
 }
 
 /// Get an item ready for changes: one that moves keeps its movement until it is told to stay.
@@ -590,3 +601,5 @@ pub const QUIETEST: f64 = -40.0
 /// Width of the panel, and the narrowest window that has room for it next to the room.
 pub const PANEL: f64 = 344.0
 pub const WIDE: f64 = 860.0
+/// Blood, and this player. The page has them too, in web/main.js.
+pub const LINKS: [str; 2] = ["https://github.com/anomalyco/blood", "https://github.com/oulianov/adm-bw64-player"]

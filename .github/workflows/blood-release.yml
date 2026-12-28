@@ -35,7 +35,7 @@ jobs:
           WGPU: v29.0.1.1
         run: |
           sudo apt-get install -yq --no-install-recommends libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
-            libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev mesa-vulkan-drivers fonts-dejavu-core xvfb patchelf
+            libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev mesa-vulkan-drivers fonts-dejavu-core xvfb imagemagick patchelf
           case "$(uname -m)" in
             aarch64) sum=015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a ;;
             *) sum=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a ;;
@@ -73,10 +73,22 @@ jobs:
             Linux) tar -xzf packages/*.tar.gz -C opened && program="$(echo opened/*/adm-player)" ;;
             Windows) 7z x -bso0 -oopened packages/*.zip && program="$(echo opened/*/adm-player.exe)" ;;
           esac
-          run=""
-          if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; fi
-          $run "$program" --play --silent --picture window.png
-          test -s window.png
+          if [ "$RUNNER_OS" != Linux ]; then
+            "$program" --play --silent --picture window.png
+            test -s window.png
+            exit
+          fi
+          # A window cannot picture itself there, so the screen is, until something is drawn on it
+          export program
+          xvfb-run -a -s "-screen 0 1280x820x24" bash -c '
+            "$program" --play --silent & player=$!
+            for i in $(seq 30); do
+              sleep 1
+              import -window root window.png
+              colors="$(identify -format %k window.png)"
+              if [ "$colors" -gt 300 ]; then break; fi
+            done
+            kill $player && [ "$colors" -gt 300 ]'
 
       - uses: actions/upload-artifact@v7
         with:

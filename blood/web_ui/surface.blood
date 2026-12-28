@@ -77,8 +77,9 @@ pub fn ui_notice(handle: u64, text: [u8]) {
 pub fn ui_modes(handle: u64, modes: [u8]) {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
     defer { std.hot.box_put<State>(handle, move s) }
-    s.model.modes = []
-    for mode in modes { s.model.modes.push(ear.RENDER_MODES[mode.to_u64()]) }
+    let there: Vec<ear.RenderMode> = []
+    for mode in modes { there.push(ear.RENDER_MODES[mode.to_u64()]) }
+    s.model.offer(move there)
     s.surface.win.invalidate()
 }
 
@@ -108,8 +109,8 @@ pub fn ui_tick(handle: u64, position: f64, playing: bool, levels: [f32], elapsed
 /// What the listener wants, as numbers: for each command its kind, how many numbers follow, and those. The kinds are
 /// 0 open, 1 demo, 2 play, 3 pause, 4 seek (sample), 5 output (index, render mode), 6 edit (item, and the edit as
 /// `ear.Edit.to_numbers` gives it), 7 listen (a number per channel), 8 head (yaw, pitch), 9 volume (gain),
-/// 10 export (format, output, render mode), 11 stop the export. Answers how many numbers there are; when `out` is too short nothing
-/// is copied, and they are kept.
+/// 10 export (format, output, render mode), 11 stop the export, 12 visit (link). Answers how many numbers there are; when
+/// `out` is too short nothing is copied, and they are kept.
 @export("ui_commands")
 pub fn ui_commands(handle: u64, mut out: [f64]) -> u32 {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
@@ -150,6 +151,7 @@ priv fn numbers_of(c: player.Command) -> (f64, Vec<f64>) {
         .Volume { gain } => (9.0, [gain]),
         .Export { format, output, mode } => (10.0, [format.to_f64(), output.to_f64(), mode.number()]),
         .StopExport => (11.0, []),
+        .Visit { link } => (12.0, [link.to_f64()]),
     }
 }
 

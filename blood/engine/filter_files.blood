@@ -22,8 +22,8 @@ pub fn RenderMode.number(m: RenderMode) -> f64 {
 pub fn RenderMode.name(m: RenderMode) -> str {
     match m {
         .Bear => "BEAR",
-        .Dodo => "Dodo (approximate)",
-        .Apap => "Apap (approximate)",
+        .Dodo => "Dodo",
+        .Apap => "Apap",
     }
 }
 
