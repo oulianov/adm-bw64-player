@@ -71,22 +71,17 @@ foreach ((string name, OutputLayout layout, RenderMode mode) in new[] { ("Stereo
 foreach (string name in results.Keys.Where(name => name != "Stereo"))
     Console.WriteLine((name.Replace("Binaural ", "") + " - stereo").PadRight(18) + string.Join("", results["Stereo"].Select((v, i) => (10 * Math.Log10(results[name][i] / v)).ToString("+0.0;-0.0").PadLeft(9))));
 
-// Tells when the first block is there, then how many times faster than it plays the file was rendered and how many
-// milliseconds the slowest block took.
+// Tells when the first block is there, then how many times faster than it plays the file was rendered.
 static void TimeBlocks(string[] args) {
     using AdmRenderer renderer = new(args[0], OutputLayout.Presets.Single(preset => preset.Name == args[2]), BearData.Load(Player.FindBearData()!));
     float[] block = [];
-    long started = Stopwatch.GetTimestamp(), last = started;
-    double slowest = 0;
+    long started = Stopwatch.GetTimestamp();
     for (long start = 0; start < renderer.Length; start += 1024) {
         renderer.Render(start, (int)Math.Min(1024, renderer.Length - start), ref block);
-        double took = Stopwatch.GetElapsedTime(last).TotalMilliseconds;
         if (start == 0) Console.Error.WriteLine("first");
-        slowest = Math.Max(slowest, took);
-        last = Stopwatch.GetTimestamp();
     }
-    double speed = renderer.Length / (double)renderer.SampleRate / Stopwatch.GetElapsedTime(started, last).TotalSeconds;
-    Console.Error.WriteLine(FormattableString.Invariant($"{speed} {slowest}"));
+    double speed = renderer.Length / (double)renderer.SampleRate / Stopwatch.GetElapsedTime(started).TotalSeconds;
+    Console.Error.WriteLine(FormattableString.Invariant($"{speed}"));
 }
 
 static void WriteRaw(string[] args) {

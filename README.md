@@ -26,9 +26,9 @@ ADM BW64 Player renders object-based audio to headphones or loudspeakers in real
 
 ## Benchmark
 
-<img src="docs/bench.svg" alt="Render speed: Blood 54× real time, C# 43× real time. Slowest block: Blood 1.9 ms, C# 17 ms. Launch to first block: Blood 6.8 ms, C# 145 ms." width="760">
+<img src="docs/bench.svg" alt="Render speed: Blood 61× real time, C# 46× real time. Time to load: Blood 5.7 ms, C# 141 ms." width="760">
 
-Binaural render of the 80-second, 16-channel demo on an Apple M3 Pro, in blocks of 1024 samples. Each figure is the median of 9 runs. C# is the [previous player](legacy/README.md), which runs the same algorithm and puts out the same samples. Its slowest block is its first, while .NET compiles the code.
+Binaural render of the 80-second, 16-channel demo on an Apple M3 Pro. Each figure is the median of 9 runs. C# is the [previous player](legacy/README.md), which runs the same algorithm and puts out the same samples. Loading covers starting the engine, reading the metadata and the impulse responses, and rendering the first block of 1024 samples. The window is not included.
 
 To repeat it once the page is [built](#get-started):
 

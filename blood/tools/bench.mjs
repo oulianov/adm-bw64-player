@@ -6,10 +6,10 @@ import { spawn } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 
-const RUNS = 9, DEADLINE = 1024 / 48
+const RUNS = 9
 const [blood, csharp, file, chart] = process.argv.slice(2)
 
-/** From the launch of a program to its first block, its speed, and its slowest block. */
+/** The speed of a program, and how long after its launch it has read the file and rendered the first block. */
 function run(program, args) {
   return new Promise((done, failed) => {
     const launched = performance.now()
@@ -21,8 +21,8 @@ function run(program, args) {
     })
     child.on("error", failed)
     child.on("close", () => {
-      const [speed, slowest] = said.trim().split("\n").at(-1).split(" ").map(Number)
-      if (first && speed && slowest) done([speed, slowest, first])
+      const speed = Number(said.trim().split("\n").at(-1))
+      if (first && speed) done([speed, first])
       else failed(new Error(said))
     })
   })
@@ -34,13 +34,12 @@ for (let i = 0; i < RUNS; i++) {
   runs.blood.push(await run(blood, [file, os.devNull, "--as", "none"]))
   runs.csharp.push(await run(csharp, [file, "--time", "Binaural"]))
 }
-const [ours, theirs] = [runs.blood, runs.csharp].map((all) => [0, 1, 2].map((i) => median(all.map((one) => one[i]))))
+const [ours, theirs] = [runs.blood, runs.csharp].map((all) => [0, 1].map((i) => median(all.map((one) => one[i]))))
 
 const digits = (x) => x.toFixed(x < 10 ? 1 : 0)
 const rows = [
   { name: "Render speed", unit: "× real time", better: "faster", by: ours[0] / theirs[0] },
-  { name: "Slowest block", unit: " ms", note: `a block plays for ${digits(DEADLINE)} ms`, better: "shorter", by: theirs[1] / ours[1] },
-  { name: "Launch to first block", unit: " ms", better: "sooner", by: theirs[2] / ours[2] }
+  { name: "Time to load", unit: " ms", note: "from launch to the first rendered block", better: "faster", by: theirs[1] / ours[1] }
 ]
 rows.forEach((row, i) => console.log(`${row.name}: Blood ${digits(ours[i])}${row.unit}, C# ${digits(theirs[i])}${row.unit}, ${digits(row.by)} times ${row.better}`))
 console.log(`${os.cpus()[0].model}, load ${os.loadavg()[0].toFixed(1)}`)

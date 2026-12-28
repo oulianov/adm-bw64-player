@@ -129,25 +129,19 @@ priv fn speed(seconds: f64, started: u64) -> str needs { std.sys.Clock } {
     "${std.text.fmt_f64_fixed(seconds, 2)} seconds of audio in ${std.text.fmt_f64_fixed(spent, 2)}, ${std.text.fmt_f64_fixed(seconds / spent, 0)} times real time"
 }
 
-/// Render everything, telling when the first block is there, then how many times faster than it plays that went and how
-/// many milliseconds the slowest block took.
+/// Render everything, telling when the first block is there, then how many times faster than it plays that went.
 priv fn time_blocks(mut session: ear.Session) needs { media.io.Source, std.sys.Stdio, std.sys.Clock } fails { ear.AdmError, media.core.Error } {
     let block: Vec<f32> = Vec.filled(ear.RENDER_BLOCK * session.channels(), 0.0)
     let started = std.sys.Clock.now()
-    let last = started
-    let slowest: u64 = 0
     let total: u64 = 0
     loop {
         let got = session.read(mut block)?
         if got == 0 { break }
-        let now = std.sys.Clock.now()
         if total == 0 { std.sys.Stdio.eprintln("first") }
-        slowest = std.num.max(slowest, now - last)
         total += got
-        last = std.sys.Clock.now()
     }
-    let speed = total.to_f64() / session.file.sample_rate.to_f64() / ((last - started).to_f64() / 1e9)
-    std.sys.Stdio.eprintln("$speed ${slowest.to_f64() / 1e6}")
+    let speed = total.to_f64() / session.file.sample_rate.to_f64() / ((std.sys.Clock.now() - started).to_f64() / 1e9)
+    std.sys.Stdio.eprintln("$speed")
 }
 
 priv fn write_raw(mut session: ear.Session, options: Options) -> f64 needs { media.io.Source, media.io.Sink } fails { ear.AdmError, media.core.Error } {
