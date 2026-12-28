@@ -84,6 +84,30 @@ pub fn DodoDecorrelator.reset(mut d: DodoDecorrelator) {
     d.sized_two_before = false
 }
 
+/// Hand over what the next samples need of those before.
+pub fn DodoDecorrelator.hold(mut d: DodoDecorrelator, mut m: Memory) {
+    m.hold_flag(mut d.fresh)
+    if !d.fresh {
+        m.hold(mut d.pre_delay)
+        m.hold_count(mut d.pre_at)
+        for line in mut d.lines { m.hold(mut line) }
+        for i in 0..4u64 { m.hold_count(mut d.line_at[i]) }
+        m.hold_gain(mut d.fast)
+        m.hold_gain(mut d.slow)
+        m.hold_gain(mut d.high_pass)
+        m.hold_gain(mut d.attack_gain)
+        m.hold_gain(mut d.decay_gain)
+    } else if m.recalls {
+        d.fresh = false
+        d.clear()
+    }
+    m.hold_count(mut d.silent)
+    m.hold_count(mut d.position)
+    m.hold_flag(mut d.sized)
+    m.hold_flag(mut d.sized_before)
+    m.hold_flag(mut d.sized_two_before)
+}
+
 /// Forget what was played and fade the next block in. The count of silent blocks is kept.
 pub fn DodoDecorrelator.clear(mut d: DodoDecorrelator) {
     if d.fresh { return }

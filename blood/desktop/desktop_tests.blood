@@ -87,6 +87,67 @@ test "after a move, a seek and another output the device gets the render from th
     }
 }
 
+/// One of the changes a listener can make while it plays.
+priv fn change(mut session: ear.Session, which: u64) {
+    match which {
+        0 => session.edit(12, moved()),
+        // A bed channel, which becomes an object and then is one of the bed again
+        1 => session.edit(1, moved()),
+        2 => session.edit(13, ear.Edit { extent: .Some(0.6) }),
+        3 => { session.head = ear.Rotation.of_head(50.0, 10.0) },
+        4 => session.edit(1, ear.Edit {}),
+        _ => { session.muted[12] = true },
+    }
+}
+
+/// What is heard of a session that starts at a sample and gets a change every third block. With some blocks `ahead`, those
+/// are rendered before each change and dropped for it.
+priv fn changed(data: ear.EngineData, output: u64, mode: ear.RenderMode, ahead: u64) -> Vec<f32> fails { ear.AdmError } {
+    let song = demo.Song.new(data.common_definitions)?
+    provide { media.io.Source = demo.Source.Song(song, 0) } {
+        let session = ear.Session.open(data, ear.OUTPUTS[output], mode)?
+        if ahead > 0 { session.reach_back(ahead) }
+        session.seek(960_000)
+        let all: Vec<f32> = []
+        for which in 0..6u64 {
+            for _ in 0..3 { listen_on(mut session, mut all)? }
+            let here = session.position()
+            let dropped: Vec<f32> = []
+            for _ in 0..ahead { listen_on(mut session, mut dropped)? }
+            if ahead > 0 {
+                // Another change, which is taken back before it is heard
+                assert session.go_back(here)
+                session.edit(14, moved())
+                listen_on(mut session, mut dropped)?
+                session.edit(14, ear.Edit {})
+            }
+            change(mut session, which)
+            if ahead > 0 { assert session.go_back(here) && !session.go_back(here + 1) }
+        }
+        for _ in 0..4 { listen_on(mut session, mut all)? }
+        all
+    }
+}
+
+priv fn listen_on(mut session: ear.Session, mut all: Vec<f32>) needs { media.io.Source } fails { ear.AdmError } {
+    let block: Vec<f32> = Vec.filled(session.due() * session.channels(), 0.0)
+    let _ = session.read(mut block)?
+    all.append_cloned(block)
+}
+
+test "a change made after going back sounds as if it had been made in time" {
+    provide { std.sys.Host } {
+        let data = test_data()?
+        let renders: Vec<(u64, ear.RenderMode)> = [(7, ear.RenderMode.Bear)]
+        for mode in data.modes() { renders.push((0, mode)) }
+        for (output, mode) in renders {
+            let want = changed(data, output, mode, 0)?
+            assert changed(data, output, mode, 1)? == want
+            assert changed(data, output, mode, 7)? == want
+        }
+    }
+}
+
 test "a file that cannot be opened leaves the one that plays" {
     provide { std.sys.Host } {
         let data = test_data()?

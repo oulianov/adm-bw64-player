@@ -1,0 +1,78 @@
+// What lets a renderer go back to a block it has rendered already, so that a change can be heard from there on. Not part of
+// the C# player.
+namespace ear
+
+/// What a renderer carried over from the blocks before one of the last blocks. Each of its parts hands over what it holds,
+/// always in the same order: to `keep` it before the block is rendered, and to get it back after `recall`.
+pub struct Memory {
+    priv samples: Vec<f32> = []
+    priv numbers: Vec<f64> = []
+    priv counts: Vec<u64> = []
+    priv recalls: bool = false
+    /// How much of each was handed over so far
+    priv sample: u64 = 0
+    priv number: u64 = 0
+    priv count: u64 = 0
+}
+
+/// From here on, what is handed over is kept, instead of what was kept before.
+pub fn Memory.keep(mut m: Memory) {
+    m.numbers.clear()
+    m.counts.clear()
+    m.recalls = false
+    m.sample = 0
+}
+
+/// From here on, what is handed over is replaced by what was kept.
+pub fn Memory.recall(mut m: Memory) {
+    m.recalls = true
+    m.sample = 0
+    m.number = 0
+    m.count = 0
+}
+
+pub fn Memory.hold(mut m: Memory, mut x: [f32]) {
+    let end = m.sample + x.len()
+    if m.recalls {
+        let _ = std.slice.copy_from(mut x, m.samples.view_of()[m.sample..end])
+    } else {
+        if end > m.samples.len() {
+            // Every block needs about as much, so there is soon room enough
+            let wider: Vec<f32> = Vec.filled(end + end / 2, 0.0)
+            let _ = std.slice.copy_from(mut wider[0..m.sample], m.samples.view_of()[0..m.sample])
+            m.samples = wider
+        }
+        let _ = std.slice.copy_from(mut m.samples[m.sample..end], x)
+    }
+    m.sample = end
+}
+
+pub fn Memory.hold_number(mut m: Memory, mut x: f64) {
+    if m.recalls {
+        x = m.numbers[m.number]
+        m.number += 1
+    } else {
+        m.numbers.push(x)
+    }
+}
+
+pub fn Memory.hold_gain(mut m: Memory, mut x: f32) {
+    let wide = x.to_f64()
+    m.hold_number(mut wide)
+    x = wide.to_f32()
+}
+
+pub fn Memory.hold_count(mut m: Memory, mut x: u64) {
+    if m.recalls {
+        x = m.counts[m.count]
+        m.count += 1
+    } else {
+        m.counts.push(x)
+    }
+}
+
+pub fn Memory.hold_flag(mut m: Memory, mut x: bool) {
+    let count: u64 = if x { 1 } else { 0 }
+    m.hold_count(mut count)
+    x = count == 1
+}

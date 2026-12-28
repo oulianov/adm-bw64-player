@@ -123,7 +123,6 @@ pub struct Session {
     priv rendering: RenderMode = RenderMode.Bear
     priv speakers: Vec<LoudspeakerRenderer> = []
     priv routing: Vec<u64> = []
-    priv input: Channels
     priv rendered: Channels
     /// Samples of `rendered` not handed out yet
     priv pending: u64 = 0
@@ -135,6 +134,21 @@ pub struct Session {
     priv discard: u64 = 0
     /// The renderer has to start over from `position`: after a seek, or a change it has not rendered with
     priv restart: bool = true
+    /// How many blocks it can go back over, and what it needs for that: a ring of the last blocks, at least one
+    priv reach: u64 = 0
+    priv kept: Vec<KeptBlock>
+    /// Blocks rendered and blocks read from the file since it last started over. It has read more after it went back.
+    priv made: u64 = 0
+    priv taken: u64 = 0
+}
+
+/// A block of the file, and where the session and its renderer were before it.
+priv struct KeptBlock {
+    input: Channels
+    memory: Memory = Memory {}
+    position: u64 = 0
+    read_position: u64 = 0
+    discard: u64 = 0
 }
 
 /// What the renderers need besides the file, as the contents of the files that come with the player.
@@ -156,7 +170,7 @@ pub fn Session.open(data: EngineData, output: Output, mode: RenderMode) -> Sessi
     let s = Session {
         items: scene.items.clone(), edits: Vec.filled(scene.items.len(), Edit {}), output: output.clone(), mode
         muted: Vec.filled(channels, false), solo: Vec.filled(channels, false), levels: Vec.filled(channels, 0.0)
-        input: Channels.new(channels, RENDER_BLOCK), rendered: Channels.new(2, RENDER_BLOCK), file, scene
+        kept: [KeptBlock { input: Channels.new(channels, RENDER_BLOCK) }], rendered: Channels.new(2, RENDER_BLOCK), file, scene
     }
     s.set_output(data, output, mode)?
     s
@@ -187,7 +201,9 @@ pub fn Session.set_output(mut s: Session, data: EngineData, output: Output, mode
         let layout = to.ear_layout()
         s.routing = to.routing(layout)
         s.rendered = Channels.new(layout.len(), RENDER_BLOCK)
-        s.speakers = [LoudspeakerRenderer.new(layout, s.items, data.design, RENDER_BLOCK, s.file.sample_rate) catch { e => fail unrenderable(e) }]
+        let r = LoudspeakerRenderer.new(layout, s.items, data.design, RENDER_BLOCK, s.file.sample_rate) catch { e => fail unrenderable(e) }
+        r.reach_back(s.reach)
+        s.speakers = [r]
     }
     s.output = to
     s.start_over()
@@ -216,7 +232,9 @@ pub fn Session.prepare_binaural(mut s: Session, data: EngineData) -> bool fails 
             if s.apap.is_empty() && data.has(.Apap) {
                 let tuning = ApapData.load(data.filters) catch { _ => fail AdmError.Invalid { message: "The filters of the Apap render mode are damaged." } }
                 if tuning.sample_rate == rate {
-                    s.apap.push(ApapRenderer.new(tuning, s.items, RENDER_BLOCK, rate) catch { e => fail unrenderable(e) })
+                    let r = ApapRenderer.new(tuning, s.items, RENDER_BLOCK, rate) catch { e => fail unrenderable(e) }
+                    r.reach_back(s.reach)
+                    s.apap.push(r)
                 } else {
                     s.notice = "The Apap render mode needs a ${tuning.sample_rate} Hz file."
                 }
@@ -233,7 +251,9 @@ pub fn Session.prepare_binaural(mut s: Session, data: EngineData) -> bool fails 
             s.notice = "Binaural needs a ${tuning.sample_rate} Hz file."
             return false
         }
-        s.bear.push(BearRenderer.new(tuning, s.items, RENDER_BLOCK, rate) catch { e => fail unrenderable(e) })
+        let r = BearRenderer.new(tuning, s.items, RENDER_BLOCK, rate) catch { e => fail unrenderable(e) }
+        r.reach_back(s.reach)
+        s.bear.push(r)
     } else if s.bear.is_empty() {
         s.notice = "Binaural needs the BEAR data file."
         return false
@@ -253,6 +273,56 @@ pub fn Session.edit(mut s: Session, item: u64, edit: Edit) {
     for r in mut s.dodo { r.changed(s.items, item) }
     for r in mut s.apap { r.changed(s.items, item) }
     for r in mut s.speakers { r.changed(s.items, item) }
+}
+
+/// Be able to go back over this many blocks from now on, which takes memory and a little time for each.
+pub fn Session.reach_back(mut s: Session, blocks: u64) {
+    s.reach = blocks
+    s.kept = []
+    for _ in 0..std.num.max(blocks, 1) { s.kept.push(KeptBlock { input: Channels.new(s.file.channels, RENDER_BLOCK) }) }
+    for r in mut s.bear { r.reach_back(blocks) }
+    for r in mut s.apap { r.reach_back(blocks) }
+    for r in mut s.speakers { r.reach_back(blocks) }
+    s.start_over()
+}
+
+/// Go back to a sample where a block began, `due` samples after the one before, and render again from there with what has
+/// changed since. It goes on from the sound before that sample, so what was handed out until there still fits. False when
+/// that is too far back or no block began there, and then nothing happens.
+pub fn Session.go_back(mut s: Session, sample: u64) -> bool {
+    if s.restart { return false }
+    let n = s.made
+    while n > 0 && s.made - n < s.reach {
+        n -= 1
+        let slot = n % s.kept.len()
+        if s.kept[slot].position != sample { continue }
+        s.position = sample
+        s.read_position = s.kept[slot].read_position
+        s.discard = s.kept[slot].discard
+        s.pending = 0
+        s.made = n
+        s.kept[slot].memory.recall()
+        s.hold(slot)
+        return true
+    }
+    false
+}
+
+/// Have the renderer that is used hand over what it carries to the memory of a block.
+pub fn Session.hold(mut s: Session, slot: u64) {
+    if !s.output.binaural { return s.speakers[0].hold(mut s.kept[slot].memory) }
+    match s.rendering {
+        .Bear => s.bear[0].hold(mut s.kept[slot].memory),
+        .Dodo => s.dodo[0].hold(mut s.kept[slot].memory),
+        .Apap => s.apap[0].hold(mut s.kept[slot].memory),
+    }
+}
+
+/// How many samples there are until the next block begins, from where a change can be heard.
+pub fn Session.due(s: Session) -> u64 {
+    if s.pending > 0 { return s.pending }
+    let late = if s.restart { s.latency() } else { s.discard }
+    RENDER_BLOCK - late % RENDER_BLOCK
 }
 
 /// Forget what was rendered beyond the samples already handed out, after a change it does not reflect.
@@ -320,26 +390,40 @@ pub fn Session.render_block(mut s: Session) needs { media.io.Source } fails { Ad
         s.file.seek(s.position)?
         s.discard = s.latency()
         s.restart = false
+        s.made = 0
+        s.taken = 0
     }
     while s.pending == 0 {
-        // Past the end, only the renderer's tail is left to play
-        let _ = s.file.read(mut s.input)?
+        let slot = s.made % s.kept.len()
+        if s.made == s.taken {
+            // Past the end, only the renderer's tail is left to play
+            let _ = s.file.read(mut s.kept[slot].input)?
+            s.taken += 1
+        }
+        if s.reach > 0 {
+            s.kept[slot].position = s.position
+            s.kept[slot].read_position = s.read_position
+            s.kept[slot].discard = s.discard
+            s.kept[slot].memory.keep()
+            s.hold(slot)
+        }
         for c in 0..s.file.channels {
             let peak: f32 = 0.0
-            for x in s.input.of(c) { peak = peak.max(x.abs()) }
+            for x in s.kept[slot].input.of(c) { peak = peak.max(x.abs()) }
             s.levels[c] = peak
-            s.input.active[c] = s.plays(c)
+            s.kept[slot].input.active[c] = s.plays(c)
         }
         if binaural {
             match s.rendering {
-                .Bear => s.bear[0].process(s.items, s.input, s.read_position, s.head, mut s.rendered) catch { e => fail unrenderable(e) },
-                .Dodo => s.dodo[0].process(s.items, s.input, s.read_position, s.head, mut s.rendered),
-                .Apap => s.apap[0].process(s.items, s.input, s.read_position, s.head, mut s.rendered),
+                .Bear => s.bear[0].process(s.items, s.kept[slot].input, s.read_position, s.head, mut s.rendered) catch { e => fail unrenderable(e) },
+                .Dodo => s.dodo[0].process(s.items, s.kept[slot].input, s.read_position, s.head, mut s.rendered),
+                .Apap => s.apap[0].process(s.items, s.kept[slot].input, s.read_position, s.head, mut s.rendered),
             }
         } else {
-            s.speakers[0].process(s.items, s.input, s.read_position, mut s.rendered) catch { e => fail unrenderable(e) }
+            s.speakers[0].process(s.items, s.kept[slot].input, s.read_position, mut s.rendered) catch { e => fail unrenderable(e) }
         }
         s.read_position += RENDER_BLOCK
+        s.made += 1
         let late = std.num.min(s.discard, RENDER_BLOCK)
         s.pending = RENDER_BLOCK - late
         s.discard -= late

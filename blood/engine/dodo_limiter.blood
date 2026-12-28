@@ -22,6 +22,18 @@ priv struct DodoLimiter {
 
 pub fn DodoLimiter.new() -> DodoLimiter { DodoLimiter { held_left: Vec.filled(DODO_LIMITER_DELAY, 0.0), held_right: Vec.filled(DODO_LIMITER_DELAY, 0.0) } }
 
+/// Hand over what the next samples need of those before.
+pub fn DodoLimiter.hold(mut l: DodoLimiter, mut m: Memory) {
+    m.hold(mut l.held_left)
+    m.hold(mut l.held_right)
+    for i in 0..3u64 { m.hold_gain(mut l.recent[i]) }
+    m.hold_count(mut l.recent_at)
+    m.hold_gain(mut l.previous_peak)
+    m.hold_gain(mut l.gain)
+    m.hold_gain(mut l.slow)
+    m.hold_gain(mut l.fast)
+}
+
 /// Limit both ears together, in place. The samples are those of the left ear, then as many of the right ear, a multiple of
 /// the delay.
 pub fn DodoLimiter.process(mut l: DodoLimiter, tuning: DodoLimiting, mut samples: [f32]) {

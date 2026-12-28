@@ -74,7 +74,7 @@ layer Sink.Host(at: u64, length: u64): media.io.Sink, SinkPlace needs { Host } {
 
 /// What needs the worker's files.
 enum Job {
-    Open { output: ear.Output, mode: ear.RenderMode }
+    Open { output: ear.Output, mode: ear.RenderMode, reach: u64 }
     /// Render this many samples into the state's buffer.
     Read { samples: u64 }
     Export { format: ear.ExportFormat }
@@ -98,9 +98,11 @@ priv fn run(mut s: State, job: Job) -> bool needs { Host } {
 /// Answers nothing when all went well.
 priv fn work(mut s: State, job: Job) -> str needs { media.io.Source, media.io.Sink } fails { ear.AdmError } {
     match job {
-        .Open { output, mode } => {
+        .Open { output, mode, reach } => {
             s.session = []
-            s.session.push(ear.Session.open(s.data, output, mode)?)
+            let session = ear.Session.open(s.data, output, mode)?
+            if reach > 0 { session.reach_back(reach) }
+            s.session.push(session)
         },
         .Read { samples } => {
             if s.buffer.len() != samples { s.buffer = Vec.filled(samples, 0.0) }
@@ -136,15 +138,16 @@ pub fn engine_modes(handle: u64, mut out: [u8]) -> u32 {
     modes.len().to_u32()
 }
 
-/// Open the worker's file. `output` and `mode` are positions in the lists of outputs and render modes.
+/// Open the worker's file. `output` and `mode` are positions in the lists of outputs and render modes, and `reach` is how
+/// many blocks `engine_back` can go back over.
 @export("engine_open")
-pub fn engine_open(handle: u64, common: [u8], design: [u8], bear: [u8], output: u32, mode: u32) -> bool needs { Host } {
+pub fn engine_open(handle: u64, common: [u8], design: [u8], bear: [u8], output: u32, mode: u32, reach: u32) -> bool needs { Host } {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
     defer { std.hot.box_put<State>(handle, move s) }
     s.data.common_definitions = common.to_vec()
     s.data.design = design.to_vec()
     s.data.bear = bear.to_vec()
-    run(mut s, Job.Open { output: ear.OUTPUTS[output.to_u64()].clone(), mode: ear.RENDER_MODES[mode.to_u64()] })
+    run(mut s, Job.Open { output: ear.OUTPUTS[output.to_u64()].clone(), mode: ear.RENDER_MODES[mode.to_u64()], reach: reach.to_u64() })
 }
 
 priv fn copy(from: [u8], mut out: [u8]) -> u32 {
@@ -218,6 +221,22 @@ pub fn engine_position(handle: u64) -> f64 {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0.0 }
     defer { std.hot.box_put<State>(handle, move s) }
     if s.session.is_empty() { 0.0 } else { s.session[0].position().to_f64() }
+}
+
+/// How many samples there are until the next block begins.
+@export("engine_due")
+pub fn engine_due(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if s.session.is_empty() { 0 } else { s.session[0].due().to_u32() }
+}
+
+/// Go back to a sample where a block began, to render on from there with what has changed since. False when it cannot.
+@export("engine_back")
+pub fn engine_back(handle: u64, sample: f64) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if s.session.is_empty() { false } else { s.session[0].go_back(sample.to_u64()) }
 }
 
 /// Render to another output from now on, and with another renderer when that is binaural. Answers its number of channels,

@@ -150,6 +150,23 @@ pub fn LoudspeakerRenderer.reset(mut r: LoudspeakerRenderer) {
     for d in mut r.delays { d.reset() }
 }
 
+/// Be able to go back over this many blocks from now on. Forgets everything played.
+pub fn LoudspeakerRenderer.reach_back(mut r: LoudspeakerRenderer, blocks: u64) {
+    r.decorrelators.reach_back(blocks)
+    r.reset()
+}
+
+/// Hand over what the next blocks need of those before.
+pub fn LoudspeakerRenderer.hold(mut r: LoudspeakerRenderer, mut m: Memory) {
+    m.hold_flag(mut r.fresh)
+    for s in mut r.sources {
+        m.hold(mut s.previous_direct)
+        m.hold(mut s.previous_diffuse)
+    }
+    for d in mut r.delays { d.hold(mut m) }
+    r.decorrelators.hold(mut m)
+}
+
 /// Compute the gains at a time in seconds.
 pub fn LoudspeakerRenderer.control(mut r: LoudspeakerRenderer, items: Vec<Item>, time: f64) fails { Error } {
     let n = r.outputs

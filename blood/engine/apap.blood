@@ -32,6 +32,17 @@ priv struct ApapState {
     weights: [f32; 3] = [0.0; 3]
 }
 
+pub fn ApapState.hold(mut s: ApapState, mut m: Memory) {
+    m.hold_flag(mut s.audible)
+    m.hold_gain(mut s.direct)
+    m.hold_gain(mut s.room)
+    m.hold_count(mut s.early)
+    for i in 0..3u64 {
+        m.hold_count(mut s.corners[i])
+        m.hold_gain(mut s.weights[i])
+    }
+}
+
 priv fn same_filter(a: ApapState, b: ApapState) -> bool {
     for i in 0..3u64 { if a.corners[i] != b.corners[i] || a.weights[i] != b.weights[i] { return false } }
     true
@@ -53,6 +64,11 @@ pub fn ApapAllPass.process(mut f: ApapAllPass, mut samples: [f32], coefficient: 
     }
 }
 
+pub fn ApapAllPass.clear(mut f: ApapAllPass) {
+    std.slice.fill(mut f.line, 0.0)
+    f.at = 0
+}
+
 priv struct ApapSource {
     item: u64
     channel: u64
@@ -61,7 +77,9 @@ priv struct ApapSource {
     position: Vec3 = FRONT
     /// The virtual loudspeaker of a bed channel the preset places; none for sounds that are moved along with the bed
     speaker: Option<ApapPlace> = .None
+    /// The filters of a bed channel's reverb send. An edit can make an object of it, which does not use them.
     decorrelator: Vec<ApapAllPass> = []
+    decorrelates: bool = false
     /// Samples the decorrelator still rings for, and how long it rings after a sound
     ringing: u64 = 0
     ring_time: u64 = 0
@@ -105,6 +123,8 @@ priv struct ApapSpectra {
     block: u64
     bins: u64
     partitions: u64
+    /// Blocks in the rings of the sources: those the filters reach back to, and those it may have to go back over
+    slots: u64
     head_partitions: u64
     early_partitions: u64
     /// Blocks it takes for sound to leave a source's window
@@ -154,7 +174,7 @@ pub fn ApapRenderer.new(move data: ApapData, items: Vec<Item>, block: u64, sampl
     let early_partitions = if data.room { (data.latency + data.early_length + block - 1) / block } else { 0 }
     let spectra = ApapSpectra {
         fft, block, bins, partitions: std.num.max(head_partitions, early_partitions), head_partitions, early_partitions
-        window_blocks: (size + block - 1) / block
+        slots: std.num.max(head_partitions, early_partitions), window_blocks: (size + block - 1) / block
         sum_re: Vec.filled(6 * bins, 0.0), sum_im: Vec.filled(6 * bins, 0.0), time: Vec.filled(size, 0.0)
     }
     // The room comes out as late as the direct sound does
@@ -214,7 +234,8 @@ pub fn ApapSource.prepare(mut s: ApapSource, d: ApapData, item: Item) {
     match item {
         .Object { blocks, .. } => {
             s.cursor = Cursor.new(blocks)
-            s.decorrelator = []
+            s.decorrelates = false
+            for f in mut s.decorrelator { f.clear() }
         },
         .Bed { metadata, .. } => {
             let name = if metadata.labels.is_empty() { "" } else { short_label(metadata.labels[0]) }
@@ -233,14 +254,14 @@ pub fn ApapSource.prepare(mut s: ApapSource, d: ApapData, item: Item) {
                 s.position = direction(polar.azimuth, polar.elevation)
             }
             // The unit decorrelates the reverb sends of the bed, not those of objects
-            s.decorrelator = []
-            s.ring_time = 0
-            if d.room && d.decorrelation.delays.get_cloned_str("$label") is .Some(delays) {
+            for f in mut s.decorrelator { f.clear() }
+            if s.decorrelator.is_empty() && d.room && d.decorrelation.delays.get_cloned_str("$label") is .Some(delays) {
                 for delay in delays {
                     s.decorrelator.push(ApapAllPass { line: Vec.filled(delay, 0.0) })
                     s.ring_time += DECORRELATOR_TRIPS * delay
                 }
             }
+            s.decorrelates = !s.decorrelator.is_empty()
         },
         .Hoa { .. } => {},
     }
@@ -261,7 +282,7 @@ pub fn ApapRenderer.process(mut r: ApapRenderer, items: Vec<Item>, input: Channe
     let listener = head.normalized()
     let begins = start.to_f64() / r.sample_rate
     let ends = (start + block).to_f64() / r.sample_rate
-    r.spectra.head = (r.spectra.head + r.spectra.partitions - 1) % r.spectra.partitions
+    r.spectra.head = (r.spectra.head + r.spectra.slots - 1) % r.spectra.slots
     r.send.clear()
     std.slice.fill(mut r.spectra.sum_re, 0.0)
     std.slice.fill(mut r.spectra.sum_im, 0.0)
@@ -283,7 +304,7 @@ pub fn ApapRenderer.process(mut r: ApapRenderer, items: Vec<Item>, input: Channe
         } else {
             // Nothing came before this block: it starts from what applies at its first sample
             ApapSource.update(mut s, r.data, items, begins, listener)
-            if s.now.audible { ApapSource.build_filter(mut s, r.data, mut r.spectra) }
+            if s.now.audible { ApapSource.build_filter(mut s, r.data, mut r.spectra, s.now) }
             s.before = s.now
             s.primed = true
         }
@@ -292,7 +313,7 @@ pub fn ApapRenderer.process(mut r: ApapRenderer, items: Vec<Item>, input: Channe
         let new_filter = s.now.audible && !(s.has_filter && same_filter(s.filter, s.now))
         if new_filter {
             ApapSource.keep_filter(mut s)
-            ApapSource.build_filter(mut s, r.data, mut r.spectra)
+            ApapSource.build_filter(mut s, r.data, mut r.spectra, s.now)
         }
         if !new_filter && s.now.direct == s.before.direct && s.now.room == s.before.room && s.now.early == s.before.early {
             if s.now.audible {
@@ -356,10 +377,7 @@ pub fn ApapRenderer.reset(mut r: ApapRenderer) {
         s.has_filter = false
         s.hint = .None
         s.ringing = 0
-        for f in mut s.decorrelator {
-            std.slice.fill(mut f.line, 0.0)
-            f.at = 0
-        }
+        for f in mut s.decorrelator { f.clear() }
     }
     for lfe in mut r.lfes {
         lfe.delay.reset()
@@ -367,6 +385,67 @@ pub fn ApapRenderer.reset(mut r: ApapRenderer) {
         lfe.second = 0.0
     }
     r.late.reset()
+}
+
+/// Be able to go back over this many blocks from now on. Forgets everything played.
+pub fn ApapRenderer.reach_back(mut r: ApapRenderer, blocks: u64) {
+    r.spectra.slots = r.spectra.partitions + blocks
+    r.spectra.head = 0
+    for s in mut r.sources {
+        s.history_re = Vec.filled(r.spectra.slots * r.spectra.bins, 0.0)
+        s.history_im = Vec.filled(r.spectra.slots * r.spectra.bins, 0.0)
+        s.active = Vec.filled(r.spectra.slots, false)
+    }
+    r.late.reach_back(blocks)
+    r.reset()
+}
+
+/// Hand over what the next blocks need of those before. The spectra stay where they are in their rings.
+pub fn ApapRenderer.hold(mut r: ApapRenderer, mut m: Memory) {
+    m.hold_count(mut r.spectra.head)
+    for s in mut r.sources { ApapSource.hold(mut s, r.data, mut r.spectra, mut m) }
+    for lfe in mut r.lfes {
+        lfe.delay.hold(mut m)
+        m.hold_number(mut lfe.first)
+        m.hold_number(mut lfe.second)
+    }
+    r.late.hold(mut m)
+}
+
+pub fn ApapSource.hold(mut s: ApapSource, d: ApapData, mut a: ApapSpectra, mut m: Memory) {
+    m.hold_count(mut s.quiet)
+    // The first block of the window has left it when the next comes
+    let size = s.window.len()
+    if s.quiet < a.window_blocks {
+        m.hold(mut s.window[a.block..size])
+    } else if m.recalls {
+        std.slice.fill(mut s.window[a.block..size], 0.0)
+    }
+    m.hold_count(mut s.ringing)
+    let had = s.decorrelates
+    m.hold_flag(mut had)
+    if had {
+        for f in mut s.decorrelator {
+            m.hold(mut f.line)
+            m.hold_count(mut f.at)
+        }
+    }
+    // An edit since then made an object of the bed channel, or the other way around
+    if had != s.decorrelates { for f in mut s.decorrelator { f.clear() } }
+    m.hold_flag(mut s.primed)
+    s.now.hold(mut m)
+    let hint = s.hint ?? std.u64.MAX
+    m.hold_count(mut hint)
+    s.hint = if hint == std.u64.MAX { .None } else { .Some(hint) }
+
+    let made = s.has_filter
+    let made_for = s.filter
+    m.hold_flag(mut s.has_filter)
+    s.filter.hold(mut m)
+    if s.has_filter && !(made && same_filter(made_for, s.filter)) {
+        let state = s.filter
+        ApapSource.build_filter(mut s, d, mut a, state)
+    }
 }
 
 /// Take in a block of a source. False when nothing of the source is left in the blocks the filters reach back to.
@@ -388,7 +467,7 @@ pub fn ApapSource.remember(mut s: ApapSource, mut a: ApapSpectra, samples: [f32]
             a.fft.forward(s.window, mut s.history_re[at..at + a.bins], mut s.history_im[at..at + a.bins])
         }
     }
-    for active in s.active { if active { return true } }
+    for p in 0..a.partitions { if s.active[(head + p) % a.slots] { return true } }
     false
 }
 
@@ -457,24 +536,24 @@ pub fn ApapSource.keep_filter(mut s: ApapSource) {
     std.mem.swap(mut s.filter_im, mut s.old_filter_im)
 }
 
-/// Make the head filter of a source's current direction: the filters of the three measured directions around it, blended.
-pub fn ApapSource.build_filter(mut s: ApapSource, d: ApapData, mut a: ApapSpectra) {
+/// Make the head filter of the direction a state is for: the filters of the three measured directions around it, blended.
+pub fn ApapSource.build_filter(mut s: ApapSource, d: ApapData, mut a: ApapSpectra, state: ApapState) {
     let length = d.kernel_length
-    let w = s.now.weights
+    let w = state.weights
     for ear in 0..2u64 {
         for p in 0..a.head_partitions {
             let from = ear * length + p * a.block
             let count = std.num.min(a.block, length - p * a.block)
-            let i = 2 * length * s.now.corners[0] + from
-            let j = 2 * length * s.now.corners[1] + from
-            let k = 2 * length * s.now.corners[2] + from
+            let i = 2 * length * state.corners[0] + from
+            let j = 2 * length * state.corners[1] + from
+            let k = 2 * length * state.corners[2] + from
             std.slice.fill(mut a.time, 0.0)
             for n in 0..count { a.time[n] = w[0] * d.head_kernels[i + n] + w[1] * d.head_kernels[j + n] + w[2] * d.head_kernels[k + n] }
             let at = (ear * a.head_partitions + p) * a.bins
             a.fft.forward(a.time, mut s.filter_re[at..at + a.bins], mut s.filter_im[at..at + a.bins])
         }
     }
-    s.filter = s.now
+    s.filter = state
     s.has_filter = true
 }
 
@@ -503,7 +582,7 @@ pub fn ApapSpectra.add(mut a: ApapSpectra, sum: u64, s: ApapSource, old: bool, s
     for ear in 0..2u64 {
         let to = (sum + ear) * bins
         for p in 0..a.head_partitions {
-            let slot = (a.head + p) % a.partitions
+            let slot = (a.head + p) % a.slots
             if !s.active[slot] { continue }
             let x = slot * bins
             let f = (ear * a.head_partitions + p) * bins
@@ -511,7 +590,7 @@ pub fn ApapSpectra.add(mut a: ApapSpectra, sum: u64, s: ApapSource, old: bool, s
         }
         if state.room == 0.0 { continue }
         for p in 0..a.early_partitions {
-            let slot = (a.head + p) % a.partitions
+            let slot = (a.head + p) % a.slots
             if !s.active[slot] { continue }
             let x = slot * bins
             let f = ((2 * state.early + ear) * a.early_partitions + p) * bins
@@ -533,7 +612,7 @@ pub fn ApapSource.send(mut s: ApapSource, d: ApapData, samples: [f32], sound: bo
     let block = scratch.len()
     let step = (now - before) / block.to_f32()
     let sent = sound && (before != 0.0 || now != 0.0)
-    if s.decorrelator.is_empty() {
+    if !s.decorrelates {
         if sent { bus.add(0, samples, before + step, step) }
         return
     }

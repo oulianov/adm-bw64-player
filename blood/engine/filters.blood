@@ -22,6 +22,8 @@ pub struct FilterMatrix {
     priv block: u64
     priv length: u64
     priv partitions: u64
+    /// Blocks in the ring of spectra: those the filters reach back to, and those it may have to go back over
+    priv slots: u64
     /// Blocks it takes for sound to leave an input's window
     priv window_blocks: u64
     priv fft: RealFft
@@ -53,7 +55,7 @@ pub fn FilterMatrix.new(inputs: u64, outputs: u64, block: u64, length: u64) -> F
     let bins = fft.bins
     let window_blocks = (size + block - 1) / block
     FilterMatrix {
-        inputs, outputs, block, length, partitions, window_blocks, fft
+        inputs, outputs, block, length, partitions, slots: partitions, window_blocks, fft
         windows: Vec.filled(inputs * size, 0.0)
         history_re: Vec.filled(inputs * partitions * bins, 0.0)
         history_im: Vec.filled(inputs * partitions * bins, 0.0)
@@ -63,6 +65,33 @@ pub fn FilterMatrix.new(inputs: u64, outputs: u64, block: u64, length: u64) -> F
         time: Vec.filled(size, 0.0), previous: Vec.filled(block, 0.0)
         routes: Routes {}, old_routes: Routes {}, fading: false, head: 0
     }
+}
+
+/// Be able to go back over this many blocks from now on. Forgets the inputs received so far.
+pub fn FilterMatrix.reach_back(mut m: FilterMatrix, blocks: u64) {
+    m.slots = m.partitions + blocks
+    m.history_re = Vec.filled(m.inputs * m.slots * m.fft.bins, 0.0)
+    m.history_im = Vec.filled(m.inputs * m.slots * m.fft.bins, 0.0)
+    m.history_active = Vec.filled(m.inputs * m.slots, false)
+    m.head = 0
+    m.reset()
+}
+
+/// Hand over what the next blocks need of those before. The spectra stay where they are in their ring.
+pub fn FilterMatrix.hold(mut m: FilterMatrix, mut memory: Memory) {
+    memory.hold_count(mut m.head)
+    let size = m.fft.size
+    for i in 0..m.inputs {
+        memory.hold_count(mut m.quiet[i])
+        // The first block of a window has left it when the next comes
+        let from = i * size + m.block
+        if m.quiet[i] < m.window_blocks {
+            memory.hold(mut m.windows[from..(i + 1) * size])
+        } else if memory.recalls {
+            std.slice.fill(mut m.windows[from..(i + 1) * size], 0.0)
+        }
+    }
+    m.fading = false
 }
 
 /// Replace the routes. Each adds one input, filtered, to one output; several may share inputs and outputs. The taps are
@@ -101,10 +130,10 @@ pub fn FilterMatrix.process(mut m: FilterMatrix, input: Channels, mut output: Ch
     let size = m.fft.size
     let bins = m.fft.bins
     let block = m.block
-    m.head = (m.head + m.partitions - 1) % m.partitions
+    m.head = (m.head + m.slots - 1) % m.slots
     for i in 0..m.inputs {
         let sound = input.active[i] && has_sound(input.of(i))
-        let slot = i * m.partitions + m.head
+        let slot = i * m.slots + m.head
         m.history_active[slot] = sound || m.quiet[i] + 1 < m.window_blocks
         if !sound && m.quiet[i] >= m.window_blocks { continue }
 
@@ -126,9 +155,9 @@ pub fn FilterMatrix.process(mut m: FilterMatrix, input: Channels, mut output: Ch
     for o in 0..m.outputs {
         output.active[o] = true
         let from = o * block
-        m.routes.render(o, m.head, m.partitions, m.history_re, m.history_im, m.history_active, mut m.sum_re, mut m.sum_im, mut m.fft, mut m.time, mut output.samples[from..from + block])
+        m.routes.render(o, m.head, m.slots, m.partitions, m.history_re, m.history_im, m.history_active, mut m.sum_re, mut m.sum_im, mut m.fft, mut m.time, mut output.samples[from..from + block])
         if m.fading {
-            m.old_routes.render(o, m.head, m.partitions, m.history_re, m.history_im, m.history_active, mut m.sum_re, mut m.sum_im, mut m.fft, mut m.time, mut m.previous)
+            m.old_routes.render(o, m.head, m.slots, m.partitions, m.history_re, m.history_im, m.history_active, mut m.sum_re, mut m.sum_im, mut m.fft, mut m.time, mut m.previous)
             // Same ramp as the gains: the new filters are fully in on the last sample
             let step: f32 = 1.0 / block.to_f32()
             for n in 0..block {
@@ -150,13 +179,13 @@ pub fn FilterMatrix.reset(mut m: FilterMatrix) {
 
 /// The block one set of routes gives on one output: each piece of each filter applied to the input as it was that many
 /// blocks ago, summed as spectra, then transformed back once.
-pub fn Routes.render(r: Routes, output: u64, head: u64, partitions: u64, history_re: [f32], history_im: [f32], history_active: [bool], mut sum_re: [f32], mut sum_im: [f32], mut fft: RealFft, mut time: [f32], mut target: [f32]) {
+pub fn Routes.render(r: Routes, output: u64, head: u64, slots: u64, partitions: u64, history_re: [f32], history_im: [f32], history_active: [bool], mut sum_re: [f32], mut sum_im: [f32], mut fft: RealFft, mut time: [f32], mut target: [f32]) {
     let bins = fft.bins
     let any = false
     for i in 0..r.inputs.len() {
         if r.outputs[i] != output { continue }
         for p in 0..partitions {
-            let slot = r.inputs[i] * partitions + (head + p) % partitions
+            let slot = r.inputs[i] * slots + (head + p) % slots
             if !history_active[slot] { continue }
             if !any {
                 std.slice.fill(mut sum_re, 0.0)

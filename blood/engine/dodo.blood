@@ -302,6 +302,37 @@ pub fn DodoRenderer.reset(mut r: DodoRenderer) {
     r.reverberation.left = 0
 }
 
+/// Hand over what the next blocks need of those before.
+pub fn DodoRenderer.hold(mut r: DodoRenderer, mut m: Memory) {
+    m.hold_flag(mut r.fresh)
+    DodoLimiter.hold(mut r.limiter, mut m)
+    for s in mut r.sources {
+        FilterbankAnalysis.hold(mut s.analysis, mut m)
+        m.hold(mut s.previous_gains)
+        m.hold_gain(mut s.previous_send)
+        m.hold_flag(mut s.previous_audible)
+        // An object gets its decorrelator when an edit first gives it a size, which can be later than where it goes back to
+        let had = !s.decorrelated.is_empty()
+        m.hold_flag(mut had)
+        if !had && !s.decorrelated.is_empty() { s.decorrelated[0] = DodoDecorrelated.new(r.data.decorrelator) }
+        if had {
+            for d in mut s.decorrelated {
+                DodoDecorrelator.hold(mut d.decorrelator, mut m)
+                for analysis in mut d.analysis { FilterbankAnalysis.hold(mut analysis, mut m) }
+                m.hold(mut d.previous_gains)
+                for i in 0..4u64 { m.hold_gain(mut d.previous_sends[i]) }
+                m.hold_flag(mut d.previous_audible)
+            }
+        }
+    }
+    for s in mut r.synthesis { m.hold(mut s.state) }
+    for section in mut r.reverberation.allpass { m.hold(mut section) }
+    for i in 0..r.reverberation.allpass_at.len() { m.hold_count(mut r.reverberation.allpass_at[i]) }
+    m.hold(mut r.reverberation.lines)
+    m.hold_count(mut r.reverberation.at)
+    m.hold_count(mut r.reverberation.left)
+}
+
 pub fn DodoReverberation.new(d: DodoData) -> DodoReverberation {
     let slot = 2 * DODO_WIDTH
     let allpass: Vec<Vec<f32>> = []

@@ -4,20 +4,30 @@ import { Engine, demoSource } from "./engine.js"
 
 /** Samples per channel rendered at a time. */
 const BLOCK = 1024
-/**
- * How many blocks are kept ready beyond what the device takes at once, which on phones is four or more. A change is heard
- * after all of them, so it begins with the most and goes down to `LEAST` more than the device turns out to need.
- */
-const LEAST = 5, MOST = 15
-let spare = MOST, burst = 0
-/** The fewest blocks the audio thread had left since a time, counted in samples it played. */
-let fewest = Infinity, since = 0
+/** How many blocks are kept ready beyond what the device takes at once, which on phones is four or more. */
+const SPARE = 15
+/** How many blocks the engine can go back over to render them again with a change. */
+const REACH = 24
+/** A change waits when fewer blocks than this, beyond what the device takes at once, would be left meanwhile. */
+const LOW = 2
 
 let engine, source, module, data
 let port = null
 let output = { index: 0, channels: 2, fold: null }
 let info = null
-let first = 0, sent = 0, played = 0, turn = 0, ended = false
+let turn = 0
+/** Blocks are counted from the start of the sound: where the first begins and its length, the next one to render, how many
+ * the audio thread was sent, and whether the last of the piece is among those rendered. */
+let first = 0, opening = 0, next = 0, sent = 0, over = false
+/** The last block the audio thread began, when it said so, whether it waits for all that is to be ready, and how many blocks
+ * the device takes at once, which it does every so many milliseconds. */
+let begun = -1, begunAt = 0, waiting = true, burst = 1, interval = 0
+/** A change is heard in new versions of blocks sent before. The number of this version, and that of each block's newest. */
+let version = 0, versions = []
+/** The first blocks of a new version, which are sent together, and the first block that has every change. */
+let held = null, stale = 0
+/** Milliseconds it takes to render a block, on average. */
+let cost = 0
 
 /** Reads a file the listener chose, a megabyte at a time. */
 class FileSource {
@@ -111,14 +121,18 @@ async function load(base) {
 }
 
 /** Open a file, or the demo when there is none, with a new engine. The one before stays when it cannot be opened. */
-function open(file, index, mode, sink) {
+function open(file, index, mode, { sink, reach } = {}) {
   const from = file ? new FileSource(file) : demoSource(module, data.common)
   const opened = new Engine(module, from, sink)
-  const about = opened.open(data, index, mode)
+  const about = opened.open(data, index, mode, reach)
   engine = opened
   source = from
   info = about
-  first = sent = played = 0
+  first = 0
+  begun = -1
+  // What played the file before does not play this one
+  port?.close()
+  port = null
 }
 
 /** Render to another output, and say when it is not the one asked for. Answers its number of channels. */
@@ -129,49 +143,115 @@ function change(index, mode) {
   return channels
 }
 
+/** The sample a block begins at. */
+const place = (index) => index === 0 ? first : first + opening + (index - 1) * BLOCK
+
 /** Forget what was rendered ahead and go on from where the engine is. */
-function restart(next) {
-  turn = next
+function restart(now) {
+  turn = now
   first = engine.position()
-  sent = played = since = 0
-  fewest = Infinity
-  ended = false
+  opening = next = sent = stale = version = 0
+  begun = -1
+  versions = []
+  held = null
+  over = false
+  waiting = true
   port?.postMessage({ turn })
-  fill()
+  again()
 }
 
-function fill() {
-  if (!port || !info) return
-  const ready = spare + burst
-  while (!ended && sent - played < BLOCK * ready) {
-    const at = engine.position()
-    const block = new Float32Array(BLOCK * output.channels)
-    const frames = engine.read(block)
-    const levels = new Float32Array(info.channels)
-    engine.levels(levels)
-    ended = frames < BLOCK || at + frames >= info.length
-    const heard = output.fold ? folded(block, output.fold) : block
-    sent += BLOCK
-    port.postMessage({ turn, at, frames, block: heard, levels, ready, last: ended }, [heard.buffer, levels.buffer])
-  }
-}
-
-/** What the audio thread says it has played, and how much it has left. */
+/** The audio thread began a block, or has none left and waits. */
 function hear(data) {
   if (data.turn !== turn) return
-  played = data.played
-  fewest = Math.min(fewest, data.left)
-  if (data.low) spare = MOST
-  else if (played - since < info.sampleRate * 5) return
-  else spare = Math.min(Math.max(spare + LEAST - fewest, LEAST), MOST)
-  fewest = Infinity
-  since = played
+  waiting = data.begun === undefined
+  if (!waiting) {
+    begun = data.begun
+    begunAt = performance.now()
+  }
+  again()
+}
+
+/** Render the next block when it is time to, and come back for the one after it. */
+function fill() {
+  if (!port || !info) return
+  if (stale > begun + 1 && !held) goBack()
+  if (over || next - begun > SPARE + burst) return
+  render()
+  again()
+}
+const { port1: called, port2: caller } = new MessageChannel()
+let calling = false
+/** Call `fill` once every message that is here already was read: what it does depends on the last of them. */
+function again() {
+  if (calling) return
+  calling = true
+  caller.postMessage(null)
+}
+called.onmessage = () => {
+  calling = false
+  attempt(fill)
+}
+
+function render() {
+  const start = performance.now()
+  const at = engine.position(), size = engine.due()
+  const samples = new Float32Array(size * output.channels)
+  const frames = engine.read(samples)
+  const levels = new Float32Array(info.channels)
+  engine.levels(levels)
+  over = frames < size || at + frames >= info.length
+  if (next === 0) opening = size
+  const block = output.fold ? folded(samples, output.fold) : samples
+  const message = { turn, index: next, version, after: versions[next - 1], at, frames, block, levels, ready: SPARE + burst, last: over }
+  versions[next++] = version
+  cost += (performance.now() - start - cost) / (cost ? 8 : 1)
+  if (!held) return send(message)
+  held.push(message)
+  if (held.length < burst && !over) return
+  held.forEach(send)
+  held = null
+}
+
+function send(message) {
+  sent = Math.max(sent, message.index + 1)
+  port.postMessage(message, [message.block.buffer, message.levels.buffer])
+}
+
+/** Have a change heard as soon as it can be. */
+function changed() {
+  stale = next
+  again()
+}
+
+/**
+ * Go back to the first block that the audio thread will not have begun when its new version gets there. The device takes
+ * several at once on phones, and then new versions of them all have to be there.
+ */
+function goBack() {
+  const length = BLOCK / info.sampleRate * 1000, ready = sent - begun - 1
+  // What is ready has to last until it is replaced
+  if (waiting ? ready < SPARE + burst : ready * (1 - cost / length) < burst + LOW) return
+  const passed = performance.now() - begunAt
+  // After a long time without a word, nothing plays
+  const left = passed > 3 * interval ? Infinity : interval - passed
+  const from = begun + 1 + (left < burst * cost * 1.3 + 3 ? burst : 0)
+  if (stale > from) {
+    // Should the new version come too late, there has to be enough of this one to fade from
+    if (next <= from + burst && !over) return
+    if (engine.back(place(from))) {
+      next = from
+      version++
+      held = []
+      over = false
+    }
+  }
+  stale = 0
 }
 
 function folded(block, gains) {
-  const channels = gains.length / 2
-  const pair = new Float32Array(BLOCK * 2)
-  for (let i = 0; i < BLOCK; i++) {
+  const channels = gains.length / 2, length = block.length / channels
+  const pair = new Float32Array(length * 2)
+  for (let i = 0; i < length; i++) {
     let left = 0, right = 0
     for (let c = 0; c < channels; c++) {
       const x = block[i * channels + c]
@@ -193,7 +273,7 @@ async function write({ file, name, format, index, mode, edits, label }) {
   const [ending, type] = TYPES[format]
   const target = await Target.open(`export.${ending}`)
   try {
-    open(file, index, mode, target)
+    open(file, index, mode, { sink: target })
     for (const [item, numbers] of edits) engine.edit(item, numbers)
     engine.startExport(format)
     let told = 0
@@ -220,7 +300,7 @@ const actions = {
     postMessage({ type: "loaded" })
   },
   open({ file, index, mode }) {
-    open(file, index, mode)
+    open(file, index, mode, { reach: REACH })
     const mark = new Uint8Array(4)
     source.read(0, mark)
     postMessage({
@@ -232,15 +312,13 @@ const actions = {
   play({ to, turn, index, mode, channels, atOnce }) {
     const own = change(index, mode)
     // What was rendered ahead for the output before is not heard
-    engine.seek(Math.min(first + played, info.length))
+    engine.seek(place(Math.max(begun, 0)))
     output = { index, channels: own, fold: channels < own ? engine.fold(index, own) : null }
     port?.close()
     port = to
-    port.onmessage = ({ data }) => {
-      hear(data)
-      attempt(fill)
-    }
-    burst = Math.ceil(atOnce / BLOCK)
+    port.onmessage = ({ data }) => hear(data)
+    burst = Math.max(Math.ceil(atOnce / BLOCK), 1)
+    interval = Math.max(atOnce, BLOCK) / info.sampleRate * 1000
     restart(turn)
   },
   /** Change the output before anything plays. */
@@ -249,9 +327,18 @@ const actions = {
     engine.seek(sample)
     restart(turn)
   },
-  edit({ item, numbers }) { engine.edit(item, numbers) },
-  listen({ channels }) { engine.listen(channels) },
-  head({ yaw, pitch }) { engine.head(yaw, pitch) },
+  edit({ item, numbers }) {
+    engine.edit(item, numbers)
+    changed()
+  },
+  listen({ channels }) {
+    engine.listen(channels)
+    changed()
+  },
+  head({ yaw, pitch }) {
+    engine.head(yaw, pitch)
+    changed()
+  },
   write,
   stop() { stopped = true }
 }

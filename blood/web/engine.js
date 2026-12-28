@@ -81,10 +81,13 @@ export class Engine {
     if (!good) throw new Error(this.message() || "The engine stopped.")
   }
 
-  /** `data` holds the files `common`, `design` and `bear`, and in `filters` those of the other render modes by name. */
-  open(data, output, mode) {
+  /**
+   * `data` holds the files `common`, `design` and `bear`, and in `filters` those of the other render modes by name.
+   * `reach` is how many blocks `back` can go back over.
+   */
+  open(data, output, mode, reach = 0) {
     for (const [name, contents] of data.filters) this.lend([bytes.encode(name), contents], (...at) => this.exports.engine_filter(this.handle, ...at))
-    this.check(this.lend([data.common, data.design, data.bear], (...at) => this.exports.engine_open(this.handle, ...at, output, mode)))
+    this.check(this.lend([data.common, data.design, data.bear], (...at) => this.exports.engine_open(this.handle, ...at, output, mode, reach)))
     const [sampleRate, channels, length, bits, isFloat, mask] = this.info()
     return { sampleRate, channels, length, bits, isFloat: isFloat !== 0, mask }
   }
@@ -123,6 +126,10 @@ export class Engine {
 
   seek(sample) { this.exports.engine_seek(this.handle, sample) }
   position() { return this.exports.engine_position(this.handle) }
+  /** How many samples there are until the next block begins. */
+  due() { return this.exports.engine_due(this.handle) }
+  /** Go back to where a block began, to render on from there with what has changed since. False when it cannot. */
+  back(sample) { return this.exports.engine_back(this.handle, sample) !== 0 }
   head(yaw, pitch) { this.exports.engine_head(this.handle, yaw, pitch) }
   edit(item, numbers) { this.lend([Float64Array.from(numbers)], (at, length) => this.exports.engine_edit(this.handle, item, at, length)) }
   listen(channels) { this.lend([Uint8Array.from(channels)], (at, length) => this.exports.engine_listen(this.handle, at, length)) }

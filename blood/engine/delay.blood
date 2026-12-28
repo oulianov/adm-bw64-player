@@ -80,6 +80,17 @@ pub fn DelayLine.read(d: DelayLine, mut output: [f32], from: f64, to: f64) {
     }
 }
 
+/// Hand over what the next blocks may be read from.
+pub fn DelayLine.hold(mut d: DelayLine, mut m: Memory) {
+    m.hold_count(mut d.quiet)
+    let total = d.buffer.len()
+    if d.quiet < total {
+        m.hold(mut d.buffer[d.block..total])
+    } else if m.recalls {
+        std.slice.fill(mut d.buffer, 0.0)
+    }
+}
+
 /// Forget everything written.
 pub fn DelayLine.reset(mut d: DelayLine) {
     std.slice.fill(mut d.buffer, 0.0)

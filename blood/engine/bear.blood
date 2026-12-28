@@ -308,6 +308,42 @@ pub fn BearRenderer.reset(mut r: BearRenderer) {
     }
 }
 
+/// Be able to go back over this many blocks from now on. Forgets everything played.
+pub fn BearRenderer.reach_back(mut r: BearRenderer, blocks: u64) {
+    r.brirs.reach_back(blocks)
+    r.decorrelators.reach_back(blocks)
+    for hoa in mut r.hoa { hoa.irs.reach_back(blocks) }
+    r.reset()
+}
+
+/// Hand over what the next blocks need of those before.
+pub fn BearRenderer.hold(mut r: BearRenderer, mut m: Memory) {
+    m.hold_flag(mut r.fresh)
+    for s in mut r.sources {
+        s.delay.hold(mut m)
+        m.hold(mut s.previous_gains)
+        m.hold(mut s.previous_diffuse)
+        m.hold_number(mut s.previous_left)
+        m.hold_number(mut s.previous_right)
+    }
+    for d in mut r.static_delays { d.hold(mut m) }
+    for i in 0..r.previous_static_delay.len() { m.hold_number(mut r.previous_static_delay[i]) }
+    r.decorrelators.hold(mut m)
+    r.brirs.hold(mut m)
+    for hoa in mut r.hoa {
+        hoa.irs.hold(mut m)
+        hoa.left_delay.hold(mut m)
+        hoa.right_delay.hold(mut m)
+        for c in mut hoa.channels { m.hold(mut c.previous_gains) }
+    }
+    let loaded = r.previous_view
+    m.hold_count(mut r.previous_view)
+    if r.previous_view != loaded {
+        r.current_view = r.previous_view
+        r.load_view(false)
+    }
+}
+
 /// Use the responses of the selected view.
 pub fn BearRenderer.load_view(mut r: BearRenderer, crossfade: bool) {
     let size = r.data.speakers() * 2 * r.data.brir_length

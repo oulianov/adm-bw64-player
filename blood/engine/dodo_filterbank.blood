@@ -107,6 +107,21 @@ pub fn FilterbankAnalysis.reset(mut a: FilterbankAnalysis) {
     a.quiet = QMF_WINDOW / DODO_HOP + HYBRID_TAPS
 }
 
+/// Hand over what the next slots need of those before.
+pub fn FilterbankAnalysis.hold(mut a: FilterbankAnalysis, mut m: Memory) {
+    m.hold_count(mut a.quiet)
+    if !a.is_empty() {
+        m.hold(mut a.history)
+        m.hold(mut a.low_re)
+        m.hold(mut a.low_im)
+        m.hold(mut a.delay_re)
+        m.hold(mut a.delay_im)
+        m.hold_count(mut a.delay_at)
+    } else if m.recalls {
+        a.reset()
+    }
+}
+
 /// Take 64 new samples, or silence when there is no `sound`, and give the bands of this slot.
 pub fn FilterbankAnalysis.process(mut a: FilterbankAnalysis, mut b: Filterbank, input: [f32], sound: bool, mut bands: [f32]) {
     std.slice.copy_within(mut a.history, DODO_HOP, 0, QMF_WINDOW - DODO_HOP)
